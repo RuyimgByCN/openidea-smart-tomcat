@@ -5,6 +5,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.lang.management.ManagementFactory;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -30,6 +32,9 @@ public final class SmartTomcatLauncher {
     public static void main(String[] args) {
         try {
             execute(args);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            fail(cause.getMessage() != null ? cause.getMessage() : cause.toString());
         } catch (Exception e) {
             fail(e.getMessage() != null ? e.getMessage() : e.toString());
         }
@@ -47,6 +52,9 @@ public final class SmartTomcatLauncher {
                 break;
             case "detect":
                 handleDetect();
+                break;
+            case "detect-jdks":
+                handleDetectJdks(flags);
                 break;
             case "resolve-classpath":
                 handleResolveClasspath(flags);
@@ -86,6 +94,19 @@ public final class SmartTomcatLauncher {
     private static void handleDetect() {
         List<Map<String, Object>> servers = ServerDetector.detectAll();
         System.out.println(JsonUtil.stringify(servers));
+    }
+
+    private static void handleDetectJdks(Map<String, String> flags) {
+        String projectRootRaw = flags.get("project-root");
+        String dataDirRaw = flags.get("openidea-data-dir");
+        File projectRoot = (projectRootRaw != null && !projectRootRaw.trim().isEmpty())
+                ? new File(projectRootRaw.trim())
+                : null;
+        File dataDir = (dataDirRaw != null && !dataDirRaw.trim().isEmpty())
+                ? new File(dataDirRaw.trim())
+                : null;
+        List<Map<String, Object>> jdks = ServerDetector.detectJdks(projectRoot, dataDir);
+        System.out.println(JsonUtil.stringify(jdks));
     }
 
     private static void handleResolveClasspath(Map<String, String> flags) throws Exception {
@@ -178,6 +199,13 @@ public final class SmartTomcatLauncher {
 
         materializeCatalinaBase(spec, prep);
 
+        long existingPid = readPidFile(prep.catalinaBase);
+        if (existingPid > 0 && isTomcatPidAlive(existingPid)) {
+            sendShutdownQuietly(new String[]{"127.0.0.1"}, adminPort, "SHUTDOWN");
+            terminateTomcatPid(existingPid, 3000L);
+            deletePidFileQuietly(prep.catalinaBase);
+        }
+
         boolean openBrowser = JsonUtil.bool(spec, "openBrowser", false);
         int probePort = sslEnabled && sslPort > 0 ? sslPort : httpPort;
         if (openBrowser && probePort > 0) {
@@ -191,15 +219,42 @@ public final class SmartTomcatLauncher {
         boolean applyEnvInChild = JsonUtil.bool(spec, "applyEnvInChild", false);
 
         String currentJavaHome = canonicalOrRaw(System.getProperty("java.home", ""));
-        boolean customJre = !jreHome.isEmpty() && !canonicalOrRaw(jreHome).equals(currentJavaHome);
+        String normalizedJreHome = jreHome;
+        if (!jreHome.isEmpty()) {
+            File normalized = ServerDetector.normalizeJdkHome(new File(jreHome));
+            if (normalized != null) {
+                normalizedJreHome = normalized.getAbsolutePath();
+            }
+        }
+        String canonicalJre = canonicalOrRaw(normalizedJreHome);
+        String currentParentHome = "";
+        if (!currentJavaHome.isEmpty()) {
+            File curDir = new File(currentJavaHome);
+            if ("jre".equalsIgnoreCase(curDir.getName()) && curDir.getParentFile() != null) {
+                currentParentHome = canonicalOrRaw(curDir.getParentFile().getAbsolutePath());
+            }
+        }
+        boolean matchesCurrentJava = !canonicalJre.isEmpty()
+                && (canonicalJre.equals(currentJavaHome) || (!currentParentHome.isEmpty() && canonicalJre.equals(currentParentHome)));
+        boolean customJre = !jreHome.isEmpty() && !matchesCurrentJava;
         boolean jdwpActive = isJdwpActive();
 
         boolean needsChildProcess = customJre
                 || (!jdwpActive && (!passParentEnvs || !childEnvOverrides.isEmpty()
                         || (applyEnvInChild && !envVars.isEmpty())));
 
+        final File bootBase = prep.catalinaBase;
+        final long launcherPid = currentPid();
+        if (launcherPid > 0) {
+            writePidFileQuietly(bootBase, launcherPid);
+        }
+
         if (needsChildProcess) {
-            runTomcatInChildProcess(spec, prep, jreHome, passParentEnvs, envVars, childEnvOverrides);
+            try {
+                runTomcatInChildProcess(spec, prep, jreHome, passParentEnvs, envVars, childEnvOverrides);
+            } finally {
+                deletePidFileIfMatches(bootBase, launcherPid);
+            }
             return;
         }
 
@@ -221,13 +276,18 @@ public final class SmartTomcatLauncher {
         Runtime.getRuntime().addShutdownHook(new Thread("smart-tomcat-shutdown") {
             @Override
             public void run() {
-                sendShutdownQuietly("127.0.0.1", adminPort, "SHUTDOWN");
+                sendShutdownQuietly(new String[]{"127.0.0.1"}, adminPort, "SHUTDOWN");
+                deletePidFileIfMatches(bootBase, launcherPid);
             }
         });
 
-        Class<?> bootstrapClass = Class.forName("org.apache.catalina.startup.Bootstrap");
-        Method mainMethod = bootstrapClass.getMethod("main", String[].class);
-        mainMethod.invoke(null, (Object) new String[]{"start"});
+        try {
+            Class<?> bootstrapClass = Class.forName("org.apache.catalina.startup.Bootstrap");
+            Method mainMethod = bootstrapClass.getMethod("main", String[].class);
+            mainMethod.invoke(null, (Object) new String[]{"start"});
+        } finally {
+            deletePidFileIfMatches(bootBase, launcherPid);
+        }
     }
 
     private static boolean isJdwpActive() {
@@ -252,7 +312,7 @@ public final class SmartTomcatLauncher {
             public void run() {
                 long deadline = System.currentTimeMillis() + 60000L;
                 while (System.currentTimeMillis() < deadline) {
-                    if (isTcpListening("127.0.0.1", port, 300)) {
+                    if (isLoopbackPortListening(port, 300)) {
                         try {
                             Thread.sleep(350L);
                         } catch (InterruptedException ignored) {
@@ -352,7 +412,7 @@ public final class SmartTomcatLauncher {
         Thread hook = new Thread("smart-tomcat-child-shutdown") {
             @Override
             public void run() {
-                sendShutdownQuietly("127.0.0.1", adminPort, "SHUTDOWN");
+                sendShutdownQuietly(new String[]{"127.0.0.1"}, adminPort, "SHUTDOWN");
                 proc.destroy();
             }
         };
@@ -380,13 +440,93 @@ public final class SmartTomcatLauncher {
         int waitPort = flags.containsKey("wait-port") ? Integer.parseInt(flags.get("wait-port")) : 0;
         long timeoutMs = flags.containsKey("timeout-ms") ? Long.parseLong(flags.get("timeout-ms")) : 20000L;
 
-        sendShutdownWithRetry("127.0.0.1", port, cmd, 2500L);
-        boolean released = true;
-        if (waitPort > 0) {
-            released = waitForPortRelease("127.0.0.1", waitPort, timeoutMs);
+        String rawBase = flags.get("catalina-base");
+        File base = (rawBase != null && !rawBase.trim().isEmpty()) ? new File(rawBase.trim()) : null;
+        String configuredAddress = null;
+        long trackedPid = -1L;
+        if (base != null) {
+            assertNotTomcatInstallation(base);
+            trackedPid = readPidFile(base);
+            TomcatXmlUtil.ServerShutdownInfo shutInfo =
+                    TomcatXmlUtil.readServerShutdownInfo(new File(base, "conf/server.xml"));
+            if (!flags.containsKey("shutdown-cmd") && shutInfo.shutdown != null && !shutInfo.shutdown.trim().isEmpty()) {
+                cmd = shutInfo.shutdown;
+            }
+            if (shutInfo.address != null && isLoopbackHost(shutInfo.address)) {
+                configuredAddress = shutInfo.address;
+            }
+            if (shutInfo.port != null && shutInfo.port.intValue() > 0 && port <= 0) {
+                port = shutInfo.port.intValue();
+            }
         }
+
+        List<String> hostList = new ArrayList<String>();
+        if (configuredAddress != null) {
+            hostList.add(configuredAddress);
+        }
+        if (!hostList.contains("127.0.0.1")) {
+            hostList.add("127.0.0.1");
+        }
+        String[] hosts = hostList.toArray(new String[0]);
+
+        boolean pidAliveBefore = trackedPid > 0 && isTomcatPidAlive(trackedPid);
+        boolean portOpenBefore = waitPort > 0 && isLoopbackPortListening(waitPort, 200);
+        long retryBudgetMs = (pidAliveBefore || portOpenBefore) ? 1500L : 250L;
+
+        boolean shutdownSent = false;
+        IOException lastShutdownError = null;
+        if (port > 0) {
+            try {
+                sendShutdownAnyHost(hosts, port, cmd, retryBudgetMs);
+                shutdownSent = true;
+            } catch (IOException e) {
+                lastShutdownError = e;
+            }
+        }
+
+        boolean released = true;
+        String method = "shutdown";
+        boolean alreadyStopped = false;
+
+        if (shutdownSent) {
+            if (waitPort > 0) {
+                released = waitForPortRelease("127.0.0.1", waitPort, timeoutMs);
+            }
+            if (trackedPid > 0 && isTomcatPidAlive(trackedPid)) {
+                if (!waitForPidExit(trackedPid, Math.min(4000L, timeoutMs))) {
+                    terminateTomcatPid(trackedPid, 3000L);
+                }
+            }
+            if (base != null) {
+                deletePidFileQuietly(base);
+            }
+        } else if (pidAliveBefore) {
+            method = "pid";
+            terminateTomcatPid(trackedPid, 4000L);
+            if (waitPort > 0) {
+                released = waitForPortRelease("127.0.0.1", waitPort, 5000L);
+            }
+            deletePidFileQuietly(base);
+        } else if (waitPort <= 0 || !isLoopbackPortListening(waitPort, 250)) {
+            method = "already-stopped";
+            alreadyStopped = true;
+            released = true;
+            if (base != null) {
+                deletePidFileQuietly(base);
+            }
+        } else {
+            String detail = lastShutdownError != null && lastShutdownError.getMessage() != null
+                    ? " (" + lastShutdownError.getMessage() + ")"
+                    : "";
+            throw new IllegalStateException("Tomcat admin port " + port
+                    + " did not accept SHUTDOWN while application port " + waitPort
+                    + " is still listening" + detail);
+        }
+
         Map<String, Object> out = new LinkedHashMap<String, Object>();
         out.put("stopped", Boolean.TRUE);
+        out.put("method", method);
+        out.put("alreadyStopped", Boolean.valueOf(alreadyStopped));
         out.put("adminPort", Integer.valueOf(port));
         out.put("portReleased", Boolean.valueOf(released));
         System.out.println(JsonUtil.stringify(out));
@@ -395,7 +535,7 @@ public final class SmartTomcatLauncher {
     static boolean waitForPortRelease(String host, int port, long timeoutMs) {
         long deadline = System.currentTimeMillis() + Math.max(500L, timeoutMs);
         while (System.currentTimeMillis() < deadline) {
-            if (!isTcpListening(host, port, 250)) {
+            if (!isLoopbackPortListening(port, 250)) {
                 return true;
             }
             try {
@@ -404,7 +544,16 @@ public final class SmartTomcatLauncher {
                 return false;
             }
         }
-        return !isTcpListening(host, port, 200);
+        return !isLoopbackPortListening(port, 200);
+    }
+
+    static boolean isLoopbackPortListening(int port, int timeoutMs) {
+        return isTcpListening("127.0.0.1", port, timeoutMs);
+    }
+
+    static boolean isLoopbackHost(String host) {
+        String h = host == null ? "" : host.trim().toLowerCase(Locale.ROOT);
+        return "127.0.0.1".equals(h) || "::1".equals(h) || "0:0:0:0:0:0:0:1".equals(h) || "localhost".equals(h);
     }
 
     static boolean isTcpListening(String host, int port, int timeoutMs) {
@@ -875,45 +1024,203 @@ public final class SmartTomcatLauncher {
     }
 
     static void sendShutdownWithRetry(String host, int port, String command, long retryMs) throws IOException {
-        long deadline = System.currentTimeMillis() + retryMs;
+        sendShutdownAnyHost(new String[]{host}, port, command, retryMs);
+    }
+
+    static void sendShutdownAnyHost(String[] hosts, int port, String command, long retryMs) throws IOException {
+        long deadline = System.currentTimeMillis() + Math.max(0L, retryMs);
+        IOException lastErr = null;
         while (true) {
-            try {
-                sendShutdown(host, port, command);
-                return;
-            } catch (IOException e) {
-                if (System.currentTimeMillis() >= deadline) {
-                    throw e;
+            for (String h : hosts) {
+                if (h == null || h.trim().isEmpty()) {
+                    continue;
                 }
                 try {
-                    Thread.sleep(250L);
-                } catch (InterruptedException ignored) {
-                    throw e;
+                    sendShutdown(h, port, command);
+                    return;
+                } catch (IOException e) {
+                    lastErr = e;
                 }
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                throw lastErr != null ? lastErr : new IOException("Connection refused on port " + port);
+            }
+            try {
+                Thread.sleep(200L);
+            } catch (InterruptedException ignored) {
+                throw lastErr != null ? lastErr : new IOException("Interrupted");
             }
         }
     }
 
     static void sendShutdown(String host, int port, String command) throws IOException {
         try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(host, port), 3000);
+            socket.connect(new InetSocketAddress(host, port), 1500);
             OutputStream out = socket.getOutputStream();
             out.write((command + "\r\n").getBytes(StandardCharsets.UTF_8));
             out.flush();
         }
     }
 
-    private static void sendShutdownQuietly(String host, int port, String command) {
+    private static void sendShutdownQuietly(String[] hosts, int port, String command) {
+        for (String h : hosts) {
+            try {
+                sendShutdown(h, port, command);
+                return;
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static long currentPid() {
         try {
-            sendShutdown(host, port, command);
+            String name = ManagementFactory.getRuntimeMXBean().getName();
+            int at = name.indexOf('@');
+            if (at > 0) {
+                return Long.parseLong(name.substring(0, at));
+            }
         } catch (Exception ignored) {
         }
+        return -1L;
+    }
+
+    private static File pidFile(File base) {
+        return new File(base, "smarttomcat.pid");
+    }
+
+    private static void writePidFileQuietly(File base, long pid) {
+        if (base == null || pid <= 1L) {
+            return;
+        }
+        try {
+            FileUtil.writeText(pidFile(base), pid + "\n");
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static long readPidFile(File base) {
+        if (base == null) {
+            return -1L;
+        }
+        File f = pidFile(base);
+        if (!f.isFile()) {
+            return -1L;
+        }
+        try {
+            String raw = FileUtil.readText(f).trim();
+            long pid = Long.parseLong(raw);
+            return (pid > 1L && pid != currentPid()) ? pid : -1L;
+        } catch (Exception ignored) {
+            return -1L;
+        }
+    }
+
+    private static void deletePidFileQuietly(File base) {
+        if (base == null) {
+            return;
+        }
+        try {
+            File f = pidFile(base);
+            if (f.isFile()) {
+                f.delete();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void deletePidFileIfMatches(File base, long expectedPid) {
+        if (base == null || expectedPid <= 1L) {
+            return;
+        }
+        try {
+            File f = pidFile(base);
+            if (f.isFile() && Long.toString(expectedPid).equals(FileUtil.readText(f).trim())) {
+                f.delete();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    static boolean isTomcatPidAlive(long pid) {
+        if (pid <= 1L || pid == currentPid()) {
+            return false;
+        }
+        boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        try {
+            if (windows) {
+                Process p = new ProcessBuilder("tasklist", "/FI", "PID eq " + pid, "/NH")
+                        .redirectErrorStream(true).start();
+                String out = readProcessOutput(p);
+                p.waitFor();
+                return out.contains(Long.toString(pid)) && out.toLowerCase(Locale.ROOT).contains("java");
+            }
+            Process p = new ProcessBuilder("ps", "-p", Long.toString(pid), "-o", "command=")
+                    .redirectErrorStream(true).start();
+            String out = readProcessOutput(p);
+            int code = p.waitFor();
+            return code == 0 && (out.contains("SmartTomcatLauncher")
+                    || out.contains("org.apache.catalina.startup.Bootstrap")
+                    || out.contains("catalina.base"));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean waitForPidExit(long pid, long waitMs) {
+        long deadline = System.currentTimeMillis() + Math.max(200L, waitMs);
+        while (System.currentTimeMillis() < deadline) {
+            if (!isTomcatPidAlive(pid)) {
+                return true;
+            }
+            try {
+                Thread.sleep(150L);
+            } catch (InterruptedException ignored) {
+                return !isTomcatPidAlive(pid);
+            }
+        }
+        return !isTomcatPidAlive(pid);
+    }
+
+    private static void terminateTomcatPid(long pid, long waitMs) {
+        if (!isTomcatPidAlive(pid)) {
+            return;
+        }
+        boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        try {
+            if (windows) {
+                new ProcessBuilder("taskkill", "/PID", Long.toString(pid), "/T").start().waitFor();
+                if (!waitForPidExit(pid, waitMs) && isTomcatPidAlive(pid)) {
+                    new ProcessBuilder("taskkill", "/PID", Long.toString(pid), "/T", "/F").start().waitFor();
+                }
+            } else {
+                new ProcessBuilder("kill", "-TERM", Long.toString(pid)).start().waitFor();
+                if (!waitForPidExit(pid, waitMs) && isTomcatPidAlive(pid)) {
+                    new ProcessBuilder("kill", "-KILL", Long.toString(pid)).start().waitFor();
+                    waitForPidExit(pid, 1500L);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String readProcessOutput(Process p) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                sb.append(line).append('\n');
+            }
+        }
+        return sb.toString();
     }
 
     private static String findJavaBinary(String jreHome) {
         boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
         String exe = windows ? "java.exe" : "java";
         if (jreHome != null && !jreHome.trim().isEmpty()) {
-            File candidate = new File(new File(jreHome.trim(), "bin"), exe);
+            File normalized = ServerDetector.normalizeJdkHome(new File(jreHome.trim()));
+            File base = normalized != null ? normalized : new File(jreHome.trim());
+            File candidate = new File(new File(base, "bin"), exe);
             if (candidate.isFile()) {
                 return candidate.getAbsolutePath();
             }
@@ -926,11 +1233,19 @@ public final class SmartTomcatLauncher {
         try {
             Process p = new ProcessBuilder(javaBin, "-version").redirectErrorStream(true).start();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                String line = r.readLine();
-                p.waitFor();
-                if (line != null && !line.contains("\"1.")) {
-                    return true;
+                String line;
+                boolean detected9Plus = false;
+                while ((line = r.readLine()) != null) {
+                    if (line.contains("version \"")) {
+                        detected9Plus = !line.contains("\"1.");
+                        break;
+                    }
                 }
+                while (r.readLine() != null) {
+                    // Drain remaining output
+                }
+                p.waitFor();
+                return detected9Plus;
             }
         } catch (Exception ignored) {
         }

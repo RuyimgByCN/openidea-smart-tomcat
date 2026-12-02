@@ -29,6 +29,8 @@ public final class SmartTomcatLauncherTest {
         testMaterializeAndCleanSafetyGuard();
         testRejectsCatalinaBaseAliasingHomeAndCopyAliases();
         testTcpShutdownAndPortRelease();
+        testStopAlreadyStoppedAndServerShutdownInfo();
+        testDetectOpenIdeaJdks();
         System.out.println("All SmartTomcatLauncherTest assertions passed.");
     }
 
@@ -475,6 +477,137 @@ public final class SmartTomcatLauncherTest {
             assertTrue(Arrays.equals(loggingBytes, Files.readAllBytes(fLogging.toPath())));
             assertTrue(Arrays.equals(serverXmlBytes, Files.readAllBytes(fServerXml.toPath())));
             assertTrue(Arrays.equals(keepCtxBytes, Files.readAllBytes(fKeepCtx.toPath())));
+        } finally {
+            FileUtil.deleteRecursively(tmp);
+        }
+    }
+
+    private static void testStopAlreadyStoppedAndServerShutdownInfo() throws Exception {
+        File tmp = Files.createTempDirectory("smart-tomcat-stop-test").toFile();
+        try {
+            File base = new File(tmp, "isolated-base");
+            File conf = new File(base, "conf");
+            conf.mkdirs();
+            File serverXml = new File(conf, "server.xml");
+            String patched = TomcatXmlUtil.patchServerXml(
+                    "<Server port=\"8005\" shutdown=\"SHUTDOWN\"><Service name=\"Catalina\"><Connector port=\"8080\" protocol=\"HTTP/1.1\"/></Service></Server>",
+                    18090,
+                    18095,
+                    false,
+                    8009,
+                    false,
+                    8443,
+                    "",
+                    "",
+                    "PKCS12",
+                    10,
+                    "UTF-8"
+            );
+            assertTrue(patched.contains("address=\"127.0.0.1\""));
+            FileUtil.writeText(serverXml, patched);
+
+            TomcatXmlUtil.ServerShutdownInfo info = TomcatXmlUtil.readServerShutdownInfo(serverXml);
+            assertEq(Integer.valueOf(18095), info.port);
+            assertEq("127.0.0.1", info.address);
+            assertEq("SHUTDOWN", info.shutdown);
+
+            // Find unused ephemeral ports
+            int unusedAdmin;
+            int unusedWait;
+            try (ServerSocket s1 = new ServerSocket(0); ServerSocket s2 = new ServerSocket(0)) {
+                unusedAdmin = s1.getLocalPort();
+                unusedWait = s2.getLocalPort();
+            }
+
+            // Stopping an already-stopped server must succeed cleanly without Connection refused error.
+            File stalePid = new File(base, "smarttomcat.pid");
+            FileUtil.writeText(stalePid, "999999\n");
+            SmartTomcatLauncher.execute(new String[]{
+                    "--action", "stop",
+                    "--admin-port", Integer.toString(unusedAdmin),
+                    "--wait-port", Integer.toString(unusedWait),
+                    "--catalina-base", base.getAbsolutePath()
+            });
+            assertTrue(!stalePid.exists());
+        } finally {
+            FileUtil.deleteRecursively(tmp);
+        }
+    }
+
+    private static void testDetectOpenIdeaJdks() throws Exception {
+        File tmp = Files.createTempDirectory("smart-tomcat-jdk-test").toFile();
+        try {
+            File dataDir = new File(tmp, "openidea-data");
+            File projRoot = new File(tmp, "sample-project");
+            File projConfDir = new File(projRoot, ".openidea");
+            dataDir.mkdirs();
+            projConfDir.mkdirs();
+
+            boolean windows = System.getProperty("os.name", "").toLowerCase().contains("win");
+            String javaExeName = windows ? "java.exe" : "java";
+
+            // 1) Project JDK (JDK 8)
+            File jdk8 = new File(tmp, "jdks/corretto-8");
+            new File(jdk8, "bin").mkdirs();
+            FileUtil.writeText(new File(jdk8, "bin/" + javaExeName), "#!/bin/sh\n");
+            FileUtil.writeText(new File(jdk8, "release"), "JAVA_VERSION=\"1.8.0_402\"\nIMPLEMENTOR=\"Amazon.com Inc.\"\n");
+
+            // 2) Global OpenIDEA downloaded macOS-bundle JDK (Temurin 21)
+            File jdk21Bundle = new File(dataDir, "tools/jdks/temurin-21");
+            File jdk21Home = new File(jdk21Bundle, "Contents/Home");
+            new File(jdk21Home, "bin").mkdirs();
+            FileUtil.writeText(new File(jdk21Home, "bin/" + javaExeName), "#!/bin/sh\n");
+            FileUtil.writeText(new File(jdk21Home, "release"), "JAVA_VERSION=\"21.0.5\"\nIMPLEMENTOR=\"Eclipse Adoptium\"\n");
+
+            // 3) Manually added JDK in OpenIDEA settings (JDK 17)
+            File jdk17 = new File(tmp, "jdks/zulu-17");
+            new File(jdk17, "bin").mkdirs();
+            FileUtil.writeText(new File(jdk17, "bin/" + javaExeName), "#!/bin/sh\n");
+            FileUtil.writeText(new File(jdk17, "release"), "JAVA_VERSION=\"17.0.12\"\nIMPLEMENTOR=\"Azul Systems, Inc.\"\n");
+
+            String globalToml = "[languages.java]\n"
+                    + "jdk = \"" + jdk21Bundle.getAbsolutePath().replace("\\", "\\\\") + "\"\n"
+                    + "addedJdks = [\n"
+                    + "  \"" + jdk17.getAbsolutePath().replace("\\", "\\\\") + "\",\n"
+                    + "  \"" + jdk21Home.getAbsolutePath().replace("\\", "\\\\") + "\"\n"
+                    + "]\n";
+            FileUtil.writeText(new File(dataDir, "settings.toml"), globalToml);
+
+            String projToml = "[languages.java]\n"
+                    + "jdk = \"" + jdk8.getAbsolutePath().replace("\\", "\\\\") + "\"\n";
+            FileUtil.writeText(new File(projConfDir, "settings.toml"), projToml);
+
+            List<Map<String, Object>> jdks = ServerDetector.detectJdks(projRoot, dataDir);
+            assertTrue(!jdks.isEmpty());
+
+            // Project JDK should appear first with isProjectDefault == true
+            Map<String, Object> first = jdks.get(0);
+            assertEq(jdk8.getCanonicalPath(), String.valueOf(first.get("home")));
+            assertEq("project", String.valueOf(first.get("source")));
+            assertEq(Boolean.TRUE, first.get("isProjectDefault"));
+            assertEq(Integer.valueOf(8), first.get("majorVersion"));
+
+            // Find Temurin 21 (deduplicated from bundle + Contents/Home, normalized to Contents/Home)
+            Map<String, Object> found21 = null;
+            int count21 = 0;
+            Map<String, Object> found17 = null;
+            for (Map<String, Object> item : jdks) {
+                String h = String.valueOf(item.get("home"));
+                if (jdk21Home.getCanonicalPath().equals(h)) {
+                    found21 = item;
+                    count21++;
+                } else if (jdk17.getCanonicalPath().equals(h)) {
+                    found17 = item;
+                }
+            }
+            assertEq(1, count21);
+            assertTrue(found21 != null);
+            assertEq("openidea-settings", String.valueOf(found21.get("source")));
+            assertEq(Integer.valueOf(21), found21.get("majorVersion"));
+            assertEq(Boolean.FALSE, found21.get("isProjectDefault"));
+            assertTrue(found17 != null);
+            assertEq("openidea-added", String.valueOf(found17.get("source")));
+            assertEq(Integer.valueOf(17), found17.get("majorVersion"));
         } finally {
             FileUtil.deleteRecursively(tmp);
         }

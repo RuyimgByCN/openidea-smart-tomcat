@@ -122,6 +122,13 @@ export function App() {
     if (next) applySnapshot(next);
   };
 
+  const handleRefreshJdks = async () => {
+    const res = await runRpc(() =>
+      bridge.rpc<{ snapshot: UiSnapshot }>("detectJdks"),
+    );
+    if (res?.snapshot) applySnapshot(res.snapshot);
+  };
+
   const handleCreateConfig = async () => {
     const res = await runRpc(() =>
       bridge.rpc<{ config: SmartTomcatConfig; snapshot: UiSnapshot }>("createConfig"),
@@ -383,6 +390,7 @@ export function App() {
                 selectedId={selectedConfigId}
                 servers={snapshot.servers}
                 sessions={snapshot.sessions}
+                detectedJdks={snapshot.detectedJdks ?? []}
                 detectedWebapps={snapshot.detectedWebapps}
                 modulePaths={snapshot.modulePaths}
                 busy={busy}
@@ -397,6 +405,7 @@ export function App() {
                 onBuildModule={handleBuildModule}
                 onOpenBrowser={handleOpenBrowser}
                 onBrowseDir={handleBrowseDir}
+                onRefreshJdks={handleRefreshJdks}
                 onGoToServers={() => setTab("servers")}
               />
             ) : null}

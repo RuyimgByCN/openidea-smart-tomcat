@@ -304,6 +304,23 @@ pub struct LogsResult {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DetectedJdk {
+    pub name: String,
+    pub home: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub major_version: u32,
+    #[serde(default)]
+    pub vendor: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub is_project_default: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectScan {
     pub project_root: String,
     pub project_name: String,

@@ -1,11 +1,11 @@
 id = "ruyimg.smart-tomcat"
 name = "SmartTomcat"
-version = "0.1.2"
+version = "0.1.3"
 description = "IntelliJ IDEA-style SmartTomcat plugin for OpenIDEA: zero-WAR-packaging local Tomcat runner with virtual classpath & resources mounting (Tomcat 7–11 & TomEE), isolated CATALINA_BASE, auto server detection & IDEA import, live Java Debug & HotSwap, Services tool window, console log highlighting, and WebView configuration panel."
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat"
 license = "Apache-2.0"
-change-notes = "0.1.2 — Security & safety fix: validate canonical/real CATALINA_BASE paths before any certificate generation, copy, deletion, or write in Java launcher, Rust backend, and WebView UI to reject CATALINA_HOME, symlinked/nested aliases, or any directory containing bin/bootstrap.jar, plus reject source/destination aliases in copy helpers."
+change-notes = "0.1.3 — Fix start/stop Connection refused errors (bind <Server address=\"127.0.0.1\">, read server.xml shutdown info, track smarttomcat.pid with safe process fallback, make Stop idempotent, stop prior session on re-run, handle TerminalExited), add full JDK 8–27 compatibility (--add-opens on JDK 9+), and support selecting OpenIDEA & local JDKs directly in Custom JRE."
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat.svg"
 icon-dark = "icons/tomcat_dark.svg"

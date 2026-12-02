@@ -3,6 +3,7 @@ import { formatAppUrl, validateConfigForm } from "../bridge";
 import type { I18nStrings } from "../i18n";
 import type {
   BeforeLaunchBuild,
+  DetectedJdk,
   DetectedWebapp,
   RunningSession,
   SmartTomcatConfig,
@@ -15,6 +16,7 @@ interface Props {
   selectedId: string;
   servers: TomcatServer[];
   sessions: RunningSession[];
+  detectedJdks: DetectedJdk[];
   detectedWebapps: DetectedWebapp[];
   modulePaths: string[];
   busy: boolean;
@@ -29,6 +31,7 @@ interface Props {
   onBuildModule: (id: string) => Promise<void>;
   onOpenBrowser: (id: string) => Promise<void>;
   onBrowseDir: (title: string, initial: string, relative: boolean) => Promise<string | null>;
+  onRefreshJdks: () => Promise<void>;
   onGoToServers: () => void;
 }
 
@@ -38,6 +41,7 @@ export function ConfigEditor({
   selectedId,
   servers,
   sessions,
+  detectedJdks,
   detectedWebapps,
   modulePaths,
   busy,
@@ -52,6 +56,7 @@ export function ConfigEditor({
   onBuildModule,
   onOpenBrowser,
   onBrowseDir,
+  onRefreshJdks,
   onGoToServers,
 }: Props) {
   const active = configs.find((c) => c.id === selectedId) ?? configs[0] ?? null;
@@ -142,7 +147,12 @@ export function ConfigEditor({
   ]
     .filter(Boolean)
     .join(" · ");
+  const selectedJdk = draft.jreHome.trim()
+    ? detectedJdks.find((j) => j.home === draft.jreHome.trim())
+    : undefined;
+  const projectDefaultJdk = detectedJdks.find((j) => j.isProjectDefault);
   const jvmSummary = [
+    selectedJdk?.name ?? (draft.jreHome.trim() ? t.fields.jreCustomPrefix : null),
     draft.vmOptions.trim() ? "VM" : null,
     envEntries.length > 0 ? `${envEntries.length} env` : null,
   ]
@@ -516,14 +526,54 @@ export function ConfigEditor({
               </select>
             </div>
 
-            <div className="field">
-              <label className="field-label">{t.fields.jreHome}</label>
-              <div className="input-row">
+            <div className="field full">
+              <label className="field-label">
+                <span>{t.fields.jreHome}</span>
+                <button
+                  type="button"
+                  className="link-btn"
+                  disabled={busy}
+                  onClick={() => void onRefreshJdks()}
+                >
+                  {t.fields.jreRefresh}
+                </button>
+              </label>
+              <select
+                value={draft.jreHome}
+                onChange={(e) => update({ jreHome: e.target.value })}
+              >
+                <option value="">
+                  {projectDefaultJdk
+                    ? `${t.fields.jreDefaultOption} (${t.fields.jreProjectTag}: ${projectDefaultJdk.name})`
+                    : t.fields.jreDefaultOption}
+                </option>
+                {detectedJdks.map((jdk) => {
+                  const tag = jdk.isProjectDefault
+                    ? ` [${t.fields.jreProjectTag}]`
+                    : jdk.source.startsWith("openidea")
+                      ? ` [${t.fields.jreOpenIdeaTag}]`
+                      : "";
+                  return (
+                    <option key={jdk.home} value={jdk.home}>
+                      {jdk.name}
+                      {tag} — {jdk.home}
+                    </option>
+                  );
+                })}
+                {draft.jreHome.trim() &&
+                !detectedJdks.some((j) => j.home === draft.jreHome.trim()) ? (
+                  <option value={draft.jreHome}>
+                    {t.fields.jreCustomPrefix}: {draft.jreHome}
+                  </option>
+                ) : null}
+              </select>
+              <div className="input-row" style={{ marginTop: 6 }}>
                 <input
                   type="text"
                   className="mono"
                   value={draft.jreHome}
                   placeholder={t.fields.jrePlaceholder}
+                  title={t.fields.jreManualHint}
                   onChange={(e) => update({ jreHome: e.target.value })}
                 />
                 <button

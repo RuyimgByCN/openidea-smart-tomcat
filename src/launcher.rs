@@ -1,13 +1,13 @@
 use crate::model::{
-    BuildResult, ClasspathResult, LaunchSpec, LogsResult, MaterializeResult, PreviewResult,
-    ProbeResult, RunningSession, SmartTomcatConfig, TomcatServer, parse_vm_options,
+    BuildResult, ClasspathResult, DetectedJdk, LaunchSpec, LogsResult, MaterializeResult,
+    PreviewResult, ProbeResult, RunningSession, SmartTomcatConfig, TomcatServer, parse_vm_options,
     sanitize_config_id, stable_hash_hex,
 };
 use openidea_plugin::host::Command;
 use openidea_plugin::{Error, Project, host};
 
 pub static LAUNCHER_JAR: &[u8] = include_bytes!("../launcher/smart-tomcat-launcher.jar");
-const LAUNCHER_JAR_NAME: &str = "smart-tomcat-launcher-0.1.0.jar";
+const LAUNCHER_JAR_NAME: &str = concat!("smart-tomcat-launcher-", env!("CARGO_PKG_VERSION"), ".jar");
 
 pub fn join_host_path(dir: &str, name: &str) -> String {
     let sep = if is_windows_path(dir) { '\\' } else { '/' };
@@ -153,12 +153,100 @@ pub fn write_launch_spec(plugin_dir: &str, spec: &LaunchSpec) -> Result<String, 
     Ok(spec_path)
 }
 
+pub fn parse_java_major_version(output: &str) -> Option<u32> {
+    for line in output.lines() {
+        let Some(pos) = line.find("version \"") else {
+            continue;
+        };
+        let rest = &line[pos + "version \"".len()..];
+        let token = rest.split('"').next().unwrap_or("").trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(after_1dot) = token.strip_prefix("1.") {
+            let digits: String = after_1dot
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(major) = digits.parse::<u32>() {
+                return Some(major);
+            }
+        }
+        let digits: String = token
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(major) = digits.parse::<u32>() {
+            return Some(major);
+        }
+    }
+    None
+}
+
+pub fn detect_java_major_version(project: Option<&Project>) -> Option<u32> {
+    detect_java_major_version_for("java", project)
+}
+
+pub fn detect_java_major_version_for(program: &str, project: Option<&Project>) -> Option<u32> {
+    let prog = program.trim();
+    if prog.is_empty() {
+        return None;
+    }
+    let cmd = Command::new(prog).arg("-version");
+    let out = host::run_command(&cmd, project, None).ok()?;
+    parse_java_major_version(&out.stderr).or_else(|| parse_java_major_version(&out.stdout))
+}
+
+pub fn derive_openidea_data_dir(plugin_dir: &str) -> Option<String> {
+    let trimmed = plugin_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let windows = is_windows_path(trimmed);
+    let sep = if windows { "\\" } else { "/" };
+    let unified = trimmed.replace('\\', "/");
+    let leading_slash = unified.starts_with('/');
+    let parts: Vec<&str> = unified.split('/').filter(|s| !s.is_empty()).collect();
+    for idx in 1..parts.len() {
+        if parts[idx] == ".data" && parts[idx - 1] == "plugins" {
+            let prefix_parts = &parts[..idx - 1];
+            if prefix_parts.is_empty() {
+                return None;
+            }
+            let joined = prefix_parts.join(sep);
+            return Some(if leading_slash {
+                format!("/{joined}")
+            } else {
+                joined
+            });
+        }
+    }
+    None
+}
+
+pub fn resolve_java_program(jre_home: &str) -> String {
+    let trimmed = jre_home.trim();
+    if trimmed.is_empty() {
+        return "java".to_owned();
+    }
+    if is_windows_path(trimmed) {
+        return join_host_path(&join_host_path(trimmed, "bin"), "java.exe");
+    }
+    let clean = trimmed.trim_end_matches('/');
+    if clean.ends_with(".jdk") {
+        let bundle_home = join_host_path(&join_host_path(clean, "Contents"), "Home");
+        return join_host_path(&join_host_path(&bundle_home, "bin"), "java");
+    }
+    join_host_path(&join_host_path(clean, "bin"), "java")
+}
+
 pub fn build_java_boot_args(
     launcher_jar: &str,
     server: &TomcatServer,
     cfg: &SmartTomcatConfig,
     catalina_base: &str,
     spec_path: &str,
+    add_opens: bool,
 ) -> Vec<String> {
     let cp_sep = if is_windows_path(launcher_jar) || is_windows_path(&server.tomcat_home) {
         ";"
@@ -172,14 +260,16 @@ pub fn build_java_boot_args(
     let temp_dir = join_host_path(catalina_base, "temp");
     let logging_props = join_host_path(&join_host_path(catalina_base, "conf"), "logging.properties");
 
-    let mut args = vec![
-        "-XX:+IgnoreUnrecognizedVMOptions".to_owned(),
-        "--add-opens=java.base/java.lang=ALL-UNNAMED".to_owned(),
-        "--add-opens=java.base/java.io=ALL-UNNAMED".to_owned(),
-        "--add-opens=java.base/java.util=ALL-UNNAMED".to_owned(),
-        "--add-opens=java.base/java.util.concurrent=ALL-UNNAMED".to_owned(),
-        "--add-opens=java.rmi/sun.rmi.transport=ALL-UNNAMED".to_owned(),
-    ];
+    let mut args = vec!["-XX:+IgnoreUnrecognizedVMOptions".to_owned()];
+    if add_opens {
+        args.extend([
+            "--add-opens=java.base/java.lang=ALL-UNNAMED".to_owned(),
+            "--add-opens=java.base/java.io=ALL-UNNAMED".to_owned(),
+            "--add-opens=java.base/java.util=ALL-UNNAMED".to_owned(),
+            "--add-opens=java.base/java.util.concurrent=ALL-UNNAMED".to_owned(),
+            "--add-opens=java.rmi/sun.rmi.transport=ALL-UNNAMED".to_owned(),
+        ]);
+    }
 
     let mut vm_opts = parse_vm_options(&cfg.vm_options);
     if vm_opts.len() > 160 {
@@ -240,6 +330,32 @@ pub fn detect_servers(project: Option<&Project>) -> Result<Vec<ProbeResult>, Err
     }
     serde_json::from_str::<Vec<ProbeResult>>(out.stdout.trim())
         .map_err(|e| Error::Failed(format!("Invalid detect JSON: {e}")))
+}
+
+pub fn detect_jdks(
+    project_root: Option<&str>,
+    project: Option<&Project>,
+) -> Result<Vec<DetectedJdk>, Error> {
+    let (plugin_dir, jar_path) = ensure_launcher_jar()?;
+    let mut cmd = Command::new("java")
+        .arg("-cp")
+        .arg(&jar_path)
+        .arg("io.openidea.smarttomcat.SmartTomcatLauncher")
+        .arg("--action")
+        .arg("detect-jdks");
+    if let Some(root) = project_root.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd = cmd.arg("--project-root").arg(root);
+    }
+    if let Some(data_dir) = derive_openidea_data_dir(&plugin_dir) {
+        cmd = cmd.arg("--openidea-data-dir").arg(&data_dir);
+    }
+    let out = host::run_command(&cmd, project, None)?;
+    if out.status != Some(0) {
+        let msg = non_empty_error(&out.stderr, &out.stdout, "Failed to detect JDKs");
+        return Err(Error::Failed(msg));
+    }
+    serde_json::from_str::<Vec<DetectedJdk>>(out.stdout.trim())
+        .map_err(|e| Error::Failed(format!("Invalid detect-jdks JSON: {e}")))
 }
 
 pub fn resolve_classpath(spec: &LaunchSpec, project: Option<&Project>) -> Result<ClasspathResult, Error> {
@@ -325,6 +441,7 @@ pub fn build_module(spec: &LaunchSpec, project: Option<&Project>) -> Result<Buil
 pub fn stop_server(
     admin_port: u16,
     wait_port: Option<u16>,
+    catalina_base: Option<&str>,
     project: Option<&Project>,
 ) -> Result<(), Error> {
     let (_, jar_path) = ensure_launcher_jar()?;
@@ -338,6 +455,9 @@ pub fn stop_server(
         .arg(&admin_port.to_string());
     if let Some(wp) = wait_port.filter(|&p| p > 0) {
         cmd = cmd.arg("--wait-port").arg(&wp.to_string());
+    }
+    if let Some(base) = catalina_base.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd = cmd.arg("--catalina-base").arg(base);
     }
     let out = host::run_command(&cmd, project, None)?;
     if out.status != Some(0) {
@@ -481,12 +601,60 @@ mod tests {
             &cfg,
             "/data/catalina-base/abc-demo",
             "/data/spec-abc-demo.json",
+            true,
         );
         assert!(args.contains(&"-Xmx512m".to_owned()));
+        assert!(args.iter().any(|a| a.starts_with("--add-opens=")));
         assert!(args.contains(&"-Dcatalina.home=/opt/tomcat10".to_owned()));
         assert!(args.contains(&"-Dcatalina.base=/data/catalina-base/abc-demo".to_owned()));
         assert!(args.contains(&"io.openidea.smarttomcat.SmartTomcatLauncher".to_owned()));
         assert!(args.iter().any(|a| a.contains(':') && a.contains("bootstrap.jar")));
+
+        let jdk8_args = build_java_boot_args(
+            "/data/smart-tomcat-launcher-0.1.0.jar",
+            &server,
+            &cfg,
+            "/data/catalina-base/abc-demo",
+            "/data/spec-abc-demo.json",
+            false,
+        );
+        assert!(jdk8_args.contains(&"-Xmx512m".to_owned()));
+        assert!(!jdk8_args.iter().any(|a| a.starts_with("--add-opens=")));
+    }
+
+    #[test]
+    fn parses_java_major_versions_from_8_to_27() {
+        assert_eq!(
+            parse_java_major_version("openjdk version \"1.8.0_402\"\nOpenJDK Runtime Environment"),
+            Some(8)
+        );
+        assert_eq!(
+            parse_java_major_version(
+                "Picked up JAVA_TOOL_OPTIONS: -Xmx512m\njava version \"1.8.0_392\"\n"
+            ),
+            Some(8)
+        );
+        assert_eq!(
+            parse_java_major_version("openjdk version \"11.0.22\" 2024-01-16"),
+            Some(11)
+        );
+        assert_eq!(
+            parse_java_major_version("openjdk version \"17.0.10\" 2024-01-16"),
+            Some(17)
+        );
+        assert_eq!(
+            parse_java_major_version("openjdk version \"21.0.2\" 2024-01-16"),
+            Some(21)
+        );
+        assert_eq!(
+            parse_java_major_version("openjdk version \"25.0.4\" 2026-07-21 LTS"),
+            Some(25)
+        );
+        assert_eq!(
+            parse_java_major_version("openjdk version \"27-ea\" 2026-06-16"),
+            Some(27)
+        );
+        assert_eq!(parse_java_major_version("unknown output"), None);
     }
 
     #[test]
@@ -499,5 +667,36 @@ mod tests {
         assert!(validate_catalina_base_not_home("C:\\apache\\Tomcat\\", "c:/apache/tomcat").is_err());
         assert!(validate_catalina_base_not_home("/opt/tomcat10-base", "/opt/tomcat10").is_ok());
         assert!(validate_catalina_base_not_home("", "/opt/tomcat10").is_ok());
+    }
+
+    #[test]
+    fn derives_openidea_data_dir_and_java_program() {
+        assert_eq!(
+            derive_openidea_data_dir(
+                "/Users/demo/Library/Application Support/ai.l0ng.openidea/plugins/.data/ruyimg.smart-tomcat/files"
+            ),
+            Some("/Users/demo/Library/Application Support/ai.l0ng.openidea".to_owned())
+        );
+        assert_eq!(
+            derive_openidea_data_dir(
+                "C:\\Users\\demo\\AppData\\Roaming\\ai.l0ng.openidea\\plugins\\.data\\ruyimg.smart-tomcat\\files"
+            ),
+            Some("C:\\Users\\demo\\AppData\\Roaming\\ai.l0ng.openidea".to_owned())
+        );
+        assert_eq!(derive_openidea_data_dir("/tmp/other"), None);
+
+        assert_eq!(resolve_java_program(""), "java");
+        assert_eq!(
+            resolve_java_program("/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home"),
+            "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home/bin/java"
+        );
+        assert_eq!(
+            resolve_java_program("/Library/Java/JavaVirtualMachines/temurin-21.jdk"),
+            "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home/bin/java"
+        );
+        assert_eq!(
+            resolve_java_program("C:\\Program Files\\Eclipse Adoptium\\jdk-21"),
+            "C:\\Program Files\\Eclipse Adoptium\\jdk-21\\bin\\java.exe"
+        );
     }
 }

@@ -9,13 +9,15 @@ pub mod xml_gen;
 use crate::console_rules::smart_tomcat_console_rules;
 use crate::gutter::compute_gutter_actions;
 use crate::launcher::{
-    build_java_boot_args, build_module, clean_cache, detect_servers, effective_catalina_base,
+    build_java_boot_args, build_module, clean_cache, detect_java_major_version,
+    detect_java_major_version_for, detect_jdks, detect_servers, effective_catalina_base,
     ensure_launcher_jar, materialize_config, preview_config, probe_server, read_logs,
-    resolve_classpath, stop_server, validate_catalina_base_not_home, write_launch_spec,
+    resolve_classpath, resolve_java_program, stop_server, validate_catalina_base_not_home,
+    write_launch_spec,
 };
 use crate::model::{
-    BeforeLaunchBuild, DependencyCoord, LaunchSpec, PreviewResult, ProjectScan, RunningSession,
-    SmartTomcatConfig, TomcatServer, build_app_url, filter_safe_launch_env,
+    BeforeLaunchBuild, DependencyCoord, DetectedJdk, LaunchSpec, PreviewResult, ProjectScan,
+    RunningSession, SmartTomcatConfig, TomcatServer, build_app_url, filter_safe_launch_env,
     normalize_context_path, sanitize_config_id, stable_hash_hex, validate_port,
 };
 use crate::scanner::{
@@ -50,9 +52,12 @@ pub struct SmartTomcatPlugin {
     scans: BTreeMap<String, ProjectScan>,
     previews: BTreeMap<String, PreviewResult>,
     logs_cache: BTreeMap<String, String>,
+    detected_jdks: Vec<DetectedJdk>,
+    jdks_loaded_root: Option<String>,
     console_highlight_override: Option<bool>,
     pending_panel_action: Option<Value>,
     last_project_root: Option<String>,
+    java_major: Option<u32>,
     next_seq: u64,
     storage_loaded: bool,
 }
@@ -95,6 +100,24 @@ impl SmartTomcatPlugin {
                 "false" => Some(false),
                 _ => None,
             };
+        }
+    }
+
+    fn host_java_is_9_or_newer(&mut self, project: Option<&Project>) -> bool {
+        if self.java_major.is_none() {
+            self.java_major = detect_java_major_version(project);
+        }
+        self.java_major.is_none_or(|major| major >= 9)
+    }
+
+    fn ensure_jdks_detected(&mut self, project: Option<&Project>, root: &str, force: bool) {
+        if !force && self.jdks_loaded_root.as_deref() == Some(root) {
+            return;
+        }
+        self.jdks_loaded_root = Some(root.to_owned());
+        let root_arg = (!root.trim().is_empty()).then_some(root);
+        if let Ok(jdks) = detect_jdks(root_arg, project) {
+            self.detected_jdks = jdks;
         }
     }
 
@@ -238,9 +261,11 @@ impl SmartTomcatPlugin {
     }
 
     fn open_webview_tab(&mut self, tab: &str, extra: Value, ctx: Option<&Invocation<'_>>) {
+        let proj = self.resolve_project(ctx);
         let root = self
             .ensure_scanned(ctx, false)
             .unwrap_or_else(|| self.current_project_root());
+        self.ensure_jdks_detected(proj.as_ref(), &root, false);
         let payload = json!({
             "tab": tab,
             "extra": extra,
@@ -324,6 +349,7 @@ impl SmartTomcatPlugin {
             "servers": self.servers,
             "configs": configs,
             "sessions": self.sessions,
+            "detectedJdks": self.detected_jdks,
             "detectedWebapps": scan.webapps,
             "modulePaths": scan.module_paths,
             "previews": previews_with_fallback,
@@ -736,6 +762,34 @@ impl SmartTomcatPlugin {
         Ok(picked)
     }
 
+    fn stop_config_instance(
+        &mut self,
+        cfg: &SmartTomcatConfig,
+        project: Option<&Project>,
+    ) -> Result<(), Error> {
+        let plugin_dir = host::fs::plugin_dir()?;
+        let eff_root = if cfg.project_root.is_empty() {
+            project
+                .and_then(|p| p.root().ok())
+                .unwrap_or_else(|| self.current_project_root())
+        } else {
+            cfg.project_root.clone()
+        };
+        let catalina_base = effective_catalina_base(&plugin_dir, cfg, &eff_root);
+        for srv in &self.servers {
+            validate_catalina_base_not_home(&catalina_base, &srv.tomcat_home)
+                .map_err(Error::Invalid)?;
+        }
+        let wait_port = if cfg.ssl_enabled {
+            cfg.ssl_port
+        } else {
+            cfg.http_port
+        };
+        stop_server(cfg.admin_port, Some(wait_port), Some(&catalina_base), project)?;
+        self.sessions.retain(|s| s.config_id != cfg.id);
+        Ok(())
+    }
+
     fn launch_config(&mut self, config_id: &str, debug: bool, ctx: &Invocation<'_>) -> Result<String, Error> {
         let project = self.resolve_project(Some(ctx));
         let root = project
@@ -765,12 +819,24 @@ impl SmartTomcatPlugin {
             validate_port(cfg.ssl_port, "SSL port").map_err(Error::Invalid)?;
         }
 
+        if self.sessions.iter().any(|s| s.config_id == cfg.id) {
+            let _ = self.stop_config_instance(&cfg, project.as_ref());
+        }
+
         let (plugin_dir, launcher_jar) = ensure_launcher_jar()?;
         let apply_env_in_child = !debug && (!cfg.env_vars.is_empty() || !cfg.pass_parent_envs);
         let (server, catalina_base, spec) =
             self.prepare_spec_for_config(&cfg, project.as_ref(), &root, apply_env_in_child)?;
         let spec_path = write_launch_spec(&plugin_dir, &spec)?;
-        let boot_args = build_java_boot_args(&launcher_jar, &server, &cfg, &catalina_base, &spec_path);
+        let add_opens = self.host_java_is_9_or_newer(project.as_ref());
+        let boot_args = build_java_boot_args(
+            &launcher_jar,
+            &server,
+            &cfg,
+            &catalina_base,
+            &spec_path,
+            add_opens,
+        );
 
         let op_id = if debug {
             let native_cfg_id = format!("cfg-{}", sanitize_config_id(&cfg.id));
@@ -819,13 +885,7 @@ impl SmartTomcatPlugin {
             .find(|s| s.config_id == config_id)
             .is_some_and(|s| s.debug);
         if let Some(cfg) = self.configs.iter().find(|c| c.id == config_id).cloned() {
-            let wait_port = if cfg.ssl_enabled {
-                cfg.ssl_port
-            } else {
-                cfg.http_port
-            };
-            let _ = stop_server(cfg.admin_port, Some(wait_port), proj.as_ref());
-            self.sessions.retain(|s| s.config_id != config_id);
+            let _ = self.stop_config_instance(&cfg, proj.as_ref());
         }
         self.launch_config(config_id, was_debug, ctx)
     }
@@ -932,17 +992,39 @@ impl SmartTomcatPlugin {
     fn handle_webview_rpc(&mut self, id: Value, method: &str, params: &Value, ctx: &Invocation<'_>) {
         let res: Result<Value, String> = match method {
             "getSnapshot" => {
+                let proj = self.resolve_project(Some(ctx));
                 let root = self
                     .ensure_scanned(Some(ctx), false)
                     .unwrap_or_else(|| self.current_project_root());
+                self.ensure_jdks_detected(proj.as_ref(), &root, false);
                 Ok(self.build_snapshot_json(&root))
             }
             "refreshAll" => {
+                let proj = self.resolve_project(Some(ctx));
                 let root = self
                     .ensure_scanned(Some(ctx), true)
                     .unwrap_or_else(|| self.current_project_root());
+                self.ensure_jdks_detected(proj.as_ref(), &root, true);
                 self.sync_ui_surfaces(Some(&root));
                 Ok(self.build_snapshot_json(&root))
+            }
+            "detectJdks" => {
+                let proj = self.resolve_project(Some(ctx));
+                let root = self
+                    .ensure_scanned(Some(ctx), false)
+                    .unwrap_or_else(|| self.current_project_root());
+                let root_arg = (!root.trim().is_empty()).then_some(root.as_str());
+                match detect_jdks(root_arg, proj.as_ref()) {
+                    Ok(jdks) => {
+                        self.detected_jdks = jdks.clone();
+                        self.jdks_loaded_root = Some(root.clone());
+                        Ok(json!({
+                            "jdks": jdks,
+                            "snapshot": self.build_snapshot_json(&root)
+                        }))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
             }
             "detectServers" => {
                 let proj = self.resolve_project(Some(ctx));
@@ -1205,14 +1287,8 @@ impl SmartTomcatPlugin {
                 let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
                 let proj = self.resolve_project(Some(ctx));
                 if let Some(cfg) = self.configs.iter().find(|c| c.id == cfg_id).cloned() {
-                    let wait_port = if cfg.ssl_enabled {
-                        cfg.ssl_port
-                    } else {
-                        cfg.http_port
-                    };
-                    match stop_server(cfg.admin_port, Some(wait_port), proj.as_ref()) {
+                    match self.stop_config_instance(&cfg, proj.as_ref()) {
                         Ok(()) => {
-                            self.sessions.retain(|s| s.config_id != cfg_id);
                             let root = self.current_project_root();
                             self.sync_ui_surfaces(Some(&root));
                             Ok(self.build_snapshot_json(&root))
@@ -1438,6 +1514,7 @@ impl Plugin for SmartTomcatPlugin {
         }
         if ctx.has("events") {
             let _ = host::subscribe(EventKind::RunExited);
+            let _ = host::subscribe(EventKind::TerminalExited);
             let _ = host::subscribe(EventKind::SettingsChanged);
             let _ = host::subscribe(EventKind::FilesChanged);
         }
@@ -1549,13 +1626,7 @@ impl Plugin for SmartTomcatPlugin {
                     .find(|c| c.id == cfg_id)
                     .cloned()
                     .ok_or_else(|| Error::NotFound("Configuration not found".into()))?;
-                let wait_port = if cfg.ssl_enabled {
-                    cfg.ssl_port
-                } else {
-                    cfg.http_port
-                };
-                stop_server(cfg.admin_port, Some(wait_port), proj.as_ref())?;
-                self.sessions.retain(|s| s.config_id != cfg_id);
+                self.stop_config_instance(&cfg, proj.as_ref())?;
                 let root = self.current_project_root();
                 self.sync_ui_surfaces(Some(&root));
                 Ok(None)
@@ -1640,6 +1711,14 @@ impl Plugin for SmartTomcatPlugin {
                 }
                 continue;
             }
+            if let Some(tex) = event.terminal_exited() {
+                let before = self.sessions.len();
+                self.sessions.retain(|s| s.operation_id != tex.id);
+                if self.sessions.len() != before {
+                    sessions_dirty = true;
+                }
+                continue;
+            }
             match event {
                 Event::Other { kind, .. } if kind == "settings-changed" => {
                     settings_dirty = true;
@@ -1689,6 +1768,7 @@ impl LaunchConfigurations for SmartTomcatPlugin {
         let Ok((plugin_dir, launcher_jar)) = ensure_launcher_jar() else {
             return out;
         };
+        let add_opens = self.host_java_is_9_or_newer(None);
 
         let scan = self.scans.get(project_root).cloned().unwrap_or_default();
         for cfg in self.configs_for_root(project_root) {
@@ -1720,7 +1800,22 @@ impl LaunchConfigurations for SmartTomcatPlugin {
             let Ok(spec_path) = write_launch_spec(&plugin_dir, &spec) else {
                 continue;
             };
-            let args = build_java_boot_args(&launcher_jar, server, &cfg, &catalina_base, &spec_path);
+            let program = resolve_java_program(&cfg.jre_home);
+            let cfg_add_opens = if cfg.jre_home.trim().is_empty() {
+                add_opens
+            } else if let Some(jdk) = self.detected_jdks.iter().find(|j| j.home == cfg.jre_home.trim()) {
+                jdk.major_version == 0 || jdk.major_version >= 9
+            } else {
+                detect_java_major_version_for(&program, None).is_none_or(|m| m >= 9)
+            };
+            let args = build_java_boot_args(
+                &launcher_jar,
+                server,
+                &cfg,
+                &catalina_base,
+                &spec_path,
+                cfg_add_opens,
+            );
             let (safe_env, _) = filter_safe_launch_env(&cfg.env_vars);
             let safe_id = format!("cfg-{}", sanitize_config_id(&cfg.id));
             let display_name = cfg
@@ -1740,7 +1835,7 @@ impl LaunchConfigurations for SmartTomcatPlugin {
                     } else {
                         display_name
                     },
-                    program: "java".to_owned(),
+                    program,
                     args,
                     cwd: None,
                     test: false,
@@ -1835,9 +1930,11 @@ impl Views for SmartTomcatPlugin {
                 {
                     match msg.get("op").and_then(Value::as_str) {
                         Some("ready") => {
+                            let proj = self.resolve_project(Some(ctx));
                             let root = self
                                 .ensure_scanned(Some(ctx), false)
                                 .unwrap_or_else(|| self.current_project_root());
+                            self.ensure_jdks_detected(proj.as_ref(), &root, false);
                             let pending = self.pending_panel_action.take();
                             let snapshot = self.build_snapshot_json(&root);
                             let init = json!({

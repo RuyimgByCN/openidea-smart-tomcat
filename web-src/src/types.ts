@@ -59,6 +59,16 @@ export interface DetectedWebapp {
   packaging: string;
 }
 
+export interface DetectedJdk {
+  name: string;
+  home: string;
+  version: string;
+  majorVersion: number;
+  vendor: string;
+  source: string;
+  isProjectDefault: boolean;
+}
+
 export interface RunningSession {
   operationId: string;
   configId: string;
@@ -97,6 +107,7 @@ export interface UiSnapshot {
   servers: TomcatServer[];
   configs: SmartTomcatConfig[];
   sessions: RunningSession[];
+  detectedJdks: DetectedJdk[];
   detectedWebapps: DetectedWebapp[];
   modulePaths: string[];
   previews: Record<string, ConfigPreview>;
@@ -244,6 +255,26 @@ export const DEMO_SNAPSHOT: UiSnapshot = {
     },
   ],
   sessions: [],
+  detectedJdks: [
+    {
+      name: "Temurin 21.0.5",
+      home: "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home",
+      version: "21.0.5",
+      majorVersion: 21,
+      vendor: "Temurin",
+      source: "project",
+      isProjectDefault: true,
+    },
+    {
+      name: "Corretto 1.8.0_402",
+      home: "/Library/Java/JavaVirtualMachines/amazon-corretto-8.jdk/Contents/Home",
+      version: "1.8.0_402",
+      majorVersion: 8,
+      vendor: "Corretto",
+      source: "openidea-added",
+      isProjectDefault: false,
+    },
+  ],
   detectedWebapps: [
     {
       modulePath: ".",

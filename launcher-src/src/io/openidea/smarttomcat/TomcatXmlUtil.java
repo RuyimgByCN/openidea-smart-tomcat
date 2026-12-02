@@ -90,6 +90,9 @@ public final class TomcatXmlUtil {
         Element root = doc.getDocumentElement();
         if (root != null && "Server".equals(root.getTagName())) {
             root.setAttribute("port", String.valueOf(adminPort));
+            if (root.getAttribute("address") == null || root.getAttribute("address").trim().isEmpty()) {
+                root.setAttribute("address", "127.0.0.1");
+            }
             if (root.getAttribute("shutdown") == null || root.getAttribute("shutdown").trim().isEmpty()) {
                 root.setAttribute("shutdown", "SHUTDOWN");
             }
@@ -442,6 +445,38 @@ public final class TomcatXmlUtil {
             return text.substring(1);
         }
         return text == null ? "" : text;
+    }
+
+    public static ServerShutdownInfo readServerShutdownInfo(File serverXmlFile) {
+        ServerShutdownInfo info = new ServerShutdownInfo();
+        if (serverXmlFile == null || !serverXmlFile.isFile()) {
+            return info;
+        }
+        try {
+            String raw = stripBom(FileUtil.readText(serverXmlFile));
+            DocumentBuilder builder = newSafeDocumentBuilder();
+            Document doc = builder.parse(new InputSource(new StringReader(raw)));
+            Element root = doc.getDocumentElement();
+            if (root != null && "Server".equals(root.getTagName())) {
+                info.port = parsePort(root.getAttribute("port"));
+                String addr = root.getAttribute("address");
+                if (addr != null && !addr.trim().isEmpty()) {
+                    info.address = addr.trim();
+                }
+                String shut = root.getAttribute("shutdown");
+                if (shut != null && !shut.trim().isEmpty()) {
+                    info.shutdown = shut;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return info;
+    }
+
+    public static final class ServerShutdownInfo {
+        public Integer port;
+        public String address;
+        public String shutdown;
     }
 
     public static final class PortsSummary {

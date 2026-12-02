@@ -1,0 +1,977 @@
+package io.openidea.smarttomcat;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.lang.reflect.Method;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * Pure-Java 8 launcher and tooling CLI for OpenIDEA SmartTomcat.
+ * Supports: probe, detect, resolve-classpath, preview, materialize, build, boot, stop, clean, read-logs.
+ */
+public final class SmartTomcatLauncher {
+
+    private SmartTomcatLauncher() {}
+
+    public static void main(String[] args) {
+        try {
+            Map<String, String> flags = parseArgs(args);
+            String action = flags.get("action");
+            if (action == null || action.trim().isEmpty()) {
+                fail("Missing required --action flag");
+                return;
+            }
+            switch (action) {
+                case "probe":
+                    handleProbe(flags);
+                    break;
+                case "detect":
+                    handleDetect();
+                    break;
+                case "resolve-classpath":
+                    handleResolveClasspath(flags);
+                    break;
+                case "preview":
+                    handlePreview(flags);
+                    break;
+                case "materialize":
+                    handleMaterialize(flags);
+                    break;
+                case "build":
+                    handleBuild(flags);
+                    break;
+                case "boot":
+                    handleBoot(flags);
+                    break;
+                case "stop":
+                    handleStop(flags);
+                    break;
+                case "clean":
+                    handleClean(flags);
+                    break;
+                case "read-logs":
+                    handleReadLogs(flags);
+                    break;
+                default:
+                    fail("Unknown action: " + action);
+            }
+        } catch (Exception e) {
+            fail(e.getMessage() != null ? e.getMessage() : e.toString());
+        }
+    }
+
+    private static void handleProbe(Map<String, String> flags) throws Exception {
+        String home = requireFlag(flags, "tomcat-home");
+        Map<String, Object> info = ServerDetector.probe(new File(home));
+        System.out.println(JsonUtil.stringify(info));
+    }
+
+    private static void handleDetect() {
+        List<Map<String, Object>> servers = ServerDetector.detectAll();
+        System.out.println(JsonUtil.stringify(servers));
+    }
+
+    private static void handleResolveClasspath(Map<String, String> flags) throws Exception {
+        Map<String, Object> spec = readSpec(requireFlag(flags, "spec"));
+        ClasspathResolver.Result resolved = ClasspathResolver.resolve(spec);
+        System.out.println(JsonUtil.stringify(resolved.toMap()));
+    }
+
+    private static void handlePreview(Map<String, String> flags) throws Exception {
+        Map<String, Object> spec = readSpec(requireFlag(flags, "spec"));
+        PreparedConfig prep = prepareDocuments(spec, false);
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("serverXml", prep.serverXml);
+        out.put("contextXml", prep.contextXml);
+        out.put("contextFileName", prep.contextFileName);
+        out.put("catalinaBase", prep.catalinaBase.getAbsolutePath());
+        out.put("classesDirs", prep.classpath.classesDirs);
+        out.put("jarFiles", prep.classpath.jarFiles);
+        out.put("missingArtifacts", prep.classpath.missingArtifacts);
+        System.out.println(JsonUtil.stringify(out));
+    }
+
+    private static void handleMaterialize(Map<String, String> flags) throws Exception {
+        Map<String, Object> spec = readSpec(requireFlag(flags, "spec"));
+        PreparedConfig prep = prepareDocuments(spec, true);
+        materializeCatalinaBase(spec, prep);
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("catalinaBase", prep.catalinaBase.getAbsolutePath());
+        out.put("serverXmlPath", new File(prep.catalinaBase, "conf/server.xml").getAbsolutePath());
+        out.put("contextXmlPath", new File(prep.catalinaBase, "conf/Catalina/localhost/" + prep.contextFileName).getAbsolutePath());
+        System.out.println(JsonUtil.stringify(out));
+    }
+
+    private static void handleBuild(Map<String, String> flags) throws Exception {
+        Map<String, Object> spec = readSpec(requireFlag(flags, "spec"));
+        String projectRoot = JsonUtil.str(spec, "projectRoot", "");
+        String modulePath = JsonUtil.str(spec, "modulePath", ".");
+        String mode = JsonUtil.str(spec, "beforeLaunchBuild", "auto");
+        String effectiveMode = resolveBuildMode(mode, projectRoot);
+        if ("none".equals(effectiveMode)) {
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("ok", Boolean.TRUE);
+            out.put("command", "");
+            out.put("output", "No Maven/Gradle build configuration detected.");
+            System.out.println(JsonUtil.stringify(out));
+            return;
+        }
+        StringBuilder outputBuf = new StringBuilder();
+        String cmdStr = runBeforeLaunchBuild(effectiveMode, projectRoot, modulePath, outputBuf);
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("ok", Boolean.TRUE);
+        out.put("command", cmdStr);
+        out.put("output", outputBuf.toString());
+        System.out.println(JsonUtil.stringify(out));
+    }
+
+    private static void handleBoot(Map<String, String> flags) throws Exception {
+        Map<String, Object> spec = readSpec(requireFlag(flags, "spec"));
+        String configName = JsonUtil.str(spec, "configName", "SmartTomcat");
+        String projectRoot = JsonUtil.str(spec, "projectRoot", "");
+        String modulePath = JsonUtil.str(spec, "modulePath", ".");
+        String beforeLaunchBuild = JsonUtil.str(spec, "beforeLaunchBuild", "none");
+        int httpPort = JsonUtil.integer(spec, "httpPort", 8080);
+        int sslPort = JsonUtil.integer(spec, "sslPort", 8443);
+        boolean sslEnabled = JsonUtil.bool(spec, "sslEnabled", false);
+        final int adminPort = JsonUtil.integer(spec, "adminPort", 8005);
+        String contextPath = TomcatXmlUtil.normalizeContextPath(JsonUtil.str(spec, "contextPath", "/"));
+        String appUrl = JsonUtil.str(spec, "appUrl", "").trim();
+        if (appUrl.isEmpty()) {
+            appUrl = (sslEnabled ? "https://localhost:" + sslPort : "http://localhost:" + httpPort)
+                    + ("/".equals(contextPath) ? "/" : contextPath + "/");
+        }
+
+        System.out.println("[SmartTomcat] Configuration: " + configName);
+        System.out.println("[SmartTomcat] Server Home:   " + JsonUtil.str(spec, "tomcatHome", ""));
+        System.out.println("[SmartTomcat] Context Path:  " + contextPath);
+        System.out.println("[SmartTomcat] Target URL:    " + appUrl);
+
+        if (!"none".equals(beforeLaunchBuild) && !beforeLaunchBuild.isEmpty()) {
+            String effectiveMode = resolveBuildMode(beforeLaunchBuild, projectRoot);
+            if (!"none".equals(effectiveMode)) {
+                runBeforeLaunchBuild(effectiveMode, projectRoot, modulePath, null);
+            }
+        }
+
+        PreparedConfig prep = prepareDocuments(spec, true);
+        System.out.println("[SmartTomcat] CATALINA_BASE: " + prep.catalinaBase.getAbsolutePath());
+        System.out.println("[SmartTomcat] Mounted classes dirs: " + prep.classpath.classesDirs.size()
+                + ", virtual JARs: " + prep.classpath.jarFiles.size());
+
+        materializeCatalinaBase(spec, prep);
+
+        boolean openBrowser = JsonUtil.bool(spec, "openBrowser", false);
+        int probePort = sslEnabled && sslPort > 0 ? sslPort : httpPort;
+        if (openBrowser && probePort > 0) {
+            startBrowserOpenerWhenReady(probePort, appUrl);
+        }
+
+        String jreHome = JsonUtil.str(spec, "jreHome", "").trim();
+        Map<String, String> envVars = JsonUtil.stringMap(spec, "envVars");
+        Map<String, String> childEnvOverrides = JsonUtil.stringMap(spec, "childEnvOverrides");
+        boolean passParentEnvs = JsonUtil.bool(spec, "passParentEnvs", true);
+        boolean applyEnvInChild = JsonUtil.bool(spec, "applyEnvInChild", false);
+
+        String currentJavaHome = canonicalOrRaw(System.getProperty("java.home", ""));
+        boolean customJre = !jreHome.isEmpty() && !canonicalOrRaw(jreHome).equals(currentJavaHome);
+        boolean jdwpActive = isJdwpActive();
+
+        boolean needsChildProcess = customJre
+                || (!jdwpActive && (!passParentEnvs || !childEnvOverrides.isEmpty()
+                        || (applyEnvInChild && !envVars.isEmpty())));
+
+        if (needsChildProcess) {
+            runTomcatInChildProcess(spec, prep, jreHome, passParentEnvs, envVars, childEnvOverrides);
+            return;
+        }
+
+        // In-process launch: preserves JDWP Debug & HotSwap attachment seamlessly.
+        for (Map.Entry<String, String> e : envVars.entrySet()) {
+            if (System.getenv(e.getKey()) == null && System.getProperty(e.getKey()) == null) {
+                System.setProperty(e.getKey(), e.getValue());
+            }
+        }
+        System.setProperty("catalina.home", prep.tomcatHome.getAbsolutePath());
+        System.setProperty("catalina.base", prep.catalinaBase.getAbsolutePath());
+        System.setProperty("java.io.tmpdir", new File(prep.catalinaBase, "temp").getAbsolutePath());
+        File loggingProps = new File(prep.catalinaBase, "conf/logging.properties");
+        if (loggingProps.isFile()) {
+            System.setProperty("java.util.logging.config.file", loggingProps.getAbsolutePath());
+            System.setProperty("java.util.logging.manager", "org.apache.juli.ClassLoaderLogManager");
+        }
+
+        Runtime.getRuntime().addShutdownHook(new Thread("smart-tomcat-shutdown") {
+            @Override
+            public void run() {
+                sendShutdownQuietly("127.0.0.1", adminPort, "SHUTDOWN");
+            }
+        });
+
+        Class<?> bootstrapClass = Class.forName("org.apache.catalina.startup.Bootstrap");
+        Method mainMethod = bootstrapClass.getMethod("main", String[].class);
+        mainMethod.invoke(null, (Object) new String[]{"start"});
+    }
+
+    private static boolean isJdwpActive() {
+        String toolOpts = System.getenv("JAVA_TOOL_OPTIONS");
+        if (toolOpts != null && toolOpts.toLowerCase(Locale.ROOT).contains("jdwp")) {
+            return true;
+        }
+        try {
+            for (String arg : java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments()) {
+                if (arg.toLowerCase(Locale.ROOT).contains("jdwp")) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void startBrowserOpenerWhenReady(final int port, final String url) {
+        Thread opener = new Thread("smart-tomcat-browser-opener") {
+            @Override
+            public void run() {
+                long deadline = System.currentTimeMillis() + 60000L;
+                while (System.currentTimeMillis() < deadline) {
+                    if (isTcpListening("127.0.0.1", port, 300)) {
+                        try {
+                            Thread.sleep(350L);
+                        } catch (InterruptedException ignored) {
+                            return;
+                        }
+                        openSystemBrowser(url);
+                        return;
+                    }
+                    try {
+                        Thread.sleep(400L);
+                    } catch (InterruptedException ignored) {
+                        return;
+                    }
+                }
+            }
+        };
+        opener.setDaemon(true);
+        opener.start();
+    }
+
+    private static void openSystemBrowser(String url) {
+        try {
+            String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+            if (os.contains("mac")) {
+                new ProcessBuilder("open", url).start();
+            } else if (os.contains("win")) {
+                new ProcessBuilder("cmd", "/c", "start", "", url).start();
+            } else {
+                new ProcessBuilder("xdg-open", url).start();
+            }
+        } catch (Exception e) {
+            System.err.println("[SmartTomcat] Failed to open browser: " + e.getMessage());
+        }
+    }
+
+    private static void runTomcatInChildProcess(
+            Map<String, Object> spec,
+            PreparedConfig prep,
+            String jreHome,
+            boolean passParentEnvs,
+            Map<String, String> envVars,
+            Map<String, String> envOverrides) throws Exception {
+        String javaBin = findJavaBinary(jreHome);
+        List<String> cmd = new ArrayList<String>();
+        cmd.add(javaBin);
+        cmd.add("-XX:+IgnoreUnrecognizedVMOptions");
+        if (isJava9OrNewer(javaBin)) {
+            cmd.add("--add-opens=java.base/java.lang=ALL-UNNAMED");
+            cmd.add("--add-opens=java.base/java.io=ALL-UNNAMED");
+            cmd.add("--add-opens=java.base/java.util=ALL-UNNAMED");
+            cmd.add("--add-opens=java.base/java.util.concurrent=ALL-UNNAMED");
+            cmd.add("--add-opens=java.rmi/sun.rmi.transport=ALL-UNNAMED");
+        }
+        for (String opt : JsonUtil.stringList(spec, "vmOptionsList")) {
+            if (!opt.trim().isEmpty()) {
+                cmd.add(opt.trim());
+            }
+        }
+        cmd.add("-Dcatalina.home=" + prep.tomcatHome.getAbsolutePath());
+        cmd.add("-Dcatalina.base=" + prep.catalinaBase.getAbsolutePath());
+        cmd.add("-Djava.io.tmpdir=" + new File(prep.catalinaBase, "temp").getAbsolutePath());
+        File loggingProps = new File(prep.catalinaBase, "conf/logging.properties");
+        if (loggingProps.isFile()) {
+            cmd.add("-Djava.util.logging.config.file=" + loggingProps.getAbsolutePath());
+            cmd.add("-Djava.util.logging.manager=org.apache.juli.ClassLoaderLogManager");
+        }
+        String cp = new File(prep.tomcatHome, "bin/bootstrap.jar").getAbsolutePath()
+                + File.pathSeparator
+                + new File(prep.tomcatHome, "bin/tomcat-juli.jar").getAbsolutePath();
+        cmd.add("-cp");
+        cmd.add(cp);
+        cmd.add("org.apache.catalina.startup.Bootstrap");
+        cmd.add("start");
+
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(prep.catalinaBase);
+        pb.redirectErrorStream(true);
+        if (!passParentEnvs) {
+            String path = pb.environment().get("PATH");
+            String sysRoot = pb.environment().get("SystemRoot");
+            pb.environment().clear();
+            if (path != null) {
+                pb.environment().put("PATH", path);
+            }
+            if (sysRoot != null) {
+                pb.environment().put("SystemRoot", sysRoot);
+            }
+        }
+        if (!envVars.isEmpty()) {
+            pb.environment().putAll(envVars);
+        }
+        if (!envOverrides.isEmpty()) {
+            pb.environment().putAll(envOverrides);
+        }
+        final Process proc = pb.start();
+        final int adminPort = JsonUtil.integer(spec, "adminPort", 8005);
+        Thread hook = new Thread("smart-tomcat-child-shutdown") {
+            @Override
+            public void run() {
+                sendShutdownQuietly("127.0.0.1", adminPort, "SHUTDOWN");
+                proc.destroy();
+            }
+        };
+        Runtime.getRuntime().addShutdownHook(hook);
+
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                System.out.println(line);
+            }
+        }
+        int code = proc.waitFor();
+        try {
+            Runtime.getRuntime().removeShutdownHook(hook);
+        } catch (IllegalStateException ignored) {
+        }
+        if (code != 0) {
+            System.exit(code);
+        }
+    }
+
+    private static void handleStop(Map<String, String> flags) throws Exception {
+        int port = Integer.parseInt(requireFlag(flags, "admin-port"));
+        String cmd = flags.containsKey("shutdown-cmd") ? flags.get("shutdown-cmd") : "SHUTDOWN";
+        int waitPort = flags.containsKey("wait-port") ? Integer.parseInt(flags.get("wait-port")) : 0;
+        long timeoutMs = flags.containsKey("timeout-ms") ? Long.parseLong(flags.get("timeout-ms")) : 20000L;
+
+        sendShutdownWithRetry("127.0.0.1", port, cmd, 2500L);
+        boolean released = true;
+        if (waitPort > 0) {
+            released = waitForPortRelease("127.0.0.1", waitPort, timeoutMs);
+        }
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("stopped", Boolean.TRUE);
+        out.put("adminPort", Integer.valueOf(port));
+        out.put("portReleased", Boolean.valueOf(released));
+        System.out.println(JsonUtil.stringify(out));
+    }
+
+    static boolean waitForPortRelease(String host, int port, long timeoutMs) {
+        long deadline = System.currentTimeMillis() + Math.max(500L, timeoutMs);
+        while (System.currentTimeMillis() < deadline) {
+            if (!isTcpListening(host, port, 250)) {
+                return true;
+            }
+            try {
+                Thread.sleep(200L);
+            } catch (InterruptedException ignored) {
+                return false;
+            }
+        }
+        return !isTcpListening(host, port, 200);
+    }
+
+    static boolean isTcpListening(String host, int port, int timeoutMs) {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(host, port), timeoutMs);
+            return true;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private static void handleClean(Map<String, String> flags) throws Exception {
+        File base = new File(requireFlag(flags, "catalina-base"));
+        cleanCatalinaBaseDirs(base);
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("cleaned", Boolean.TRUE);
+        out.put("catalinaBase", base.getAbsolutePath());
+        System.out.println(JsonUtil.stringify(out));
+    }
+
+    static void cleanCatalinaBaseDirs(File base) throws IOException {
+        if (base == null) {
+            throw new IllegalArgumentException("Missing catalina-base directory");
+        }
+        if (new File(base, "bin/bootstrap.jar").exists()) {
+            throw new IllegalArgumentException("Refusing to clean CATALINA_HOME directory containing bin/bootstrap.jar: " + base);
+        }
+        for (String sub : Arrays.asList("work", "temp", "logs")) {
+            File dir = new File(base, sub);
+            if (dir.isDirectory()) {
+                FileUtil.deleteContents(dir);
+            }
+        }
+    }
+
+    private static void handleReadLogs(Map<String, String> flags) throws Exception {
+        File base = new File(requireFlag(flags, "catalina-base"));
+        File logsDir = new File(base, "logs");
+        boolean clear = "true".equalsIgnoreCase(flags.get("clear"));
+        String requestedFile = flags.get("file");
+        int tail = flags.containsKey("tail") ? Math.max(1, Integer.parseInt(flags.get("tail"))) : 300;
+
+        if (clear) {
+            if (logsDir.isDirectory()) {
+                FileUtil.deleteContents(logsDir);
+            }
+            Map<String, Object> out = new LinkedHashMap<String, Object>();
+            out.put("files", Collections.emptyList());
+            out.put("selectedFile", "");
+            out.put("content", "");
+            System.out.println(JsonUtil.stringify(out));
+            return;
+        }
+
+        List<String> files = listLogFiles(logsDir);
+        String selected = (requestedFile != null && files.contains(requestedFile))
+                ? requestedFile
+                : (files.isEmpty() ? "" : files.get(0));
+        String content = "";
+        if (!selected.isEmpty()) {
+            File target = new File(logsDir, selected);
+            if (target.isFile()) {
+                content = readTailLines(target, tail);
+            }
+        }
+
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        out.put("files", files);
+        out.put("selectedFile", selected);
+        out.put("content", content);
+        System.out.println(JsonUtil.stringify(out));
+    }
+
+    static List<String> listLogFiles(File logsDir) {
+        if (!logsDir.isDirectory()) {
+            return Collections.emptyList();
+        }
+        File[] children = logsDir.listFiles();
+        if (children == null) {
+            return Collections.emptyList();
+        }
+        List<File> files = new ArrayList<File>();
+        for (File f : children) {
+            if (f.isFile()) {
+                files.add(f);
+            }
+        }
+        Collections.sort(files, new Comparator<File>() {
+            @Override
+            public int compare(File a, File b) {
+                int cmp = Long.compare(b.lastModified(), a.lastModified());
+                return cmp != 0 ? cmp : a.getName().compareTo(b.getName());
+            }
+        });
+        List<String> names = new ArrayList<String>(files.size());
+        for (File f : files) {
+            names.add(f.getName());
+        }
+        return names;
+    }
+
+    static String readTailLines(File file, int maxLines) throws IOException {
+        String text = FileUtil.readText(file);
+        String[] lines = text.split("\r?\n", -1);
+        int start = Math.max(0, lines.length - maxLines);
+        StringBuilder sb = new StringBuilder();
+        for (int i = start; i < lines.length; i++) {
+            if (i > start) {
+                sb.append('\n');
+            }
+            sb.append(lines[i]);
+        }
+        return sb.toString();
+    }
+
+    static PreparedConfig prepareDocuments(Map<String, Object> spec, boolean materializeCert) throws Exception {
+        File tomcatHome = new File(requireStr(spec, "tomcatHome"));
+        if (!new File(tomcatHome, "bin/bootstrap.jar").isFile()) {
+            throw new IllegalArgumentException("Invalid Tomcat Home (missing bin/bootstrap.jar): " + tomcatHome);
+        }
+
+        String rawCatalinaBase = JsonUtil.str(spec, "catalinaBase", "").trim();
+        if (rawCatalinaBase.isEmpty()) {
+            throw new IllegalArgumentException("Missing catalinaBase in SmartTomcat launch spec");
+        }
+        File catalinaBase = new File(rawCatalinaBase);
+
+        String projectRoot = JsonUtil.str(spec, "projectRoot", "");
+        String docBaseRaw = requireStr(spec, "deploymentDir");
+        File docBaseFile = new File(docBaseRaw);
+        if (!docBaseFile.isAbsolute() && !projectRoot.isEmpty()) {
+            docBaseFile = new File(projectRoot, docBaseRaw);
+        }
+        if (!docBaseFile.isDirectory()) {
+            throw new IllegalArgumentException("Deployment directory does not exist: " + docBaseFile);
+        }
+        String docBase = docBaseFile.getCanonicalPath();
+
+        int majorVersion = JsonUtil.integer(spec, "majorVersion", 0);
+        if (majorVersion <= 0) {
+            try {
+                Map<String, Object> probed = ServerDetector.probe(tomcatHome);
+                majorVersion = JsonUtil.integer(probed, "majorVersion", 9);
+            } catch (Exception ignored) {
+                majorVersion = 9;
+            }
+        }
+
+        int httpPort = JsonUtil.integer(spec, "httpPort", 8080);
+        int adminPort = JsonUtil.integer(spec, "adminPort", 8005);
+        boolean ajpEnabled = JsonUtil.bool(spec, "ajpEnabled", false);
+        int ajpPort = JsonUtil.integer(spec, "ajpPort", 8009);
+        boolean sslEnabled = JsonUtil.bool(spec, "sslEnabled", false);
+        int sslPort = JsonUtil.integer(spec, "sslPort", 8443);
+        String sslKeystorePath = JsonUtil.str(spec, "sslKeystorePath", "").trim();
+        String sslKeystorePass = JsonUtil.str(spec, "sslKeystorePass", "");
+        String sslKeystoreType = "PKCS12";
+
+        if (sslEnabled) {
+            if (!sslKeystorePath.isEmpty()) {
+                File ksFile = new File(sslKeystorePath);
+                if (!ksFile.isAbsolute() && !projectRoot.isEmpty()) {
+                    ksFile = new File(projectRoot, sslKeystorePath);
+                }
+                sslKeystorePath = ksFile.getAbsolutePath();
+                if (sslKeystorePath.toLowerCase(Locale.ROOT).endsWith(".jks")) {
+                    sslKeystoreType = "JKS";
+                }
+                if (sslKeystorePass.isEmpty()) {
+                    sslKeystorePass = "changeit";
+                }
+            } else {
+                File devKeystore = new File(catalinaBase, "conf/smarttomcat-dev.p12");
+                sslKeystorePath = devKeystore.getAbsolutePath();
+                if (sslKeystorePass.isEmpty()) {
+                    sslKeystorePass = "changeit";
+                }
+                if (materializeCert && !devKeystore.isFile()) {
+                    generateDevKeystore(devKeystore, sslKeystorePass);
+                }
+            }
+        }
+
+        String uriEncoding = JsonUtil.str(spec, "uriEncoding", "UTF-8");
+        boolean reloadable = JsonUtil.bool(spec, "reloadable", true);
+        boolean allowLinking = JsonUtil.bool(spec, "allowLinking", false);
+        boolean cachingAllowed = JsonUtil.bool(spec, "cachingAllowed", true);
+        int cacheMaxSize = JsonUtil.integer(spec, "cacheMaxSize", 102400);
+        String contextPath = TomcatXmlUtil.normalizeContextPath(JsonUtil.str(spec, "contextPath", "/"));
+        String contextFileName = TomcatXmlUtil.contextXmlBaseName(contextPath) + ".xml";
+
+        File sourceServerXml = new File(catalinaBase, "conf/server.xml");
+        boolean preserveCustomConf = JsonUtil.bool(spec, "preserveCustomConf", false);
+        if (!preserveCustomConf || !sourceServerXml.isFile()) {
+            sourceServerXml = new File(tomcatHome, "conf/server.xml");
+        }
+        if (!sourceServerXml.isFile()) {
+            throw new IllegalArgumentException("Missing conf/server.xml in " + tomcatHome);
+        }
+        String patchedServerXml = TomcatXmlUtil.patchServerXml(
+                FileUtil.readText(sourceServerXml),
+                httpPort,
+                adminPort,
+                ajpEnabled,
+                ajpPort,
+                sslEnabled,
+                sslPort,
+                sslKeystorePath,
+                sslKeystorePass,
+                sslKeystoreType,
+                majorVersion,
+                uriEncoding
+        );
+
+        File customContextXml = null;
+        String customCtxPath = JsonUtil.str(spec, "contextXmlPath", "").trim();
+        if (!customCtxPath.isEmpty()) {
+            File f = new File(customCtxPath);
+            if (!f.isAbsolute() && !projectRoot.isEmpty()) {
+                f = new File(projectRoot, customCtxPath);
+            }
+            if (f.isFile()) {
+                customContextXml = f;
+            }
+        } else {
+            File metaInfContext = new File(docBaseFile, "META-INF/context.xml");
+            if (metaInfContext.isFile()) {
+                customContextXml = metaInfContext;
+            }
+        }
+
+        ClasspathResolver.Result classpath = ClasspathResolver.resolve(spec);
+        String contextXml = TomcatXmlUtil.buildContextXml(
+                majorVersion,
+                contextPath,
+                docBase,
+                reloadable,
+                allowLinking,
+                cachingAllowed,
+                cacheMaxSize,
+                classpath.classesDirs,
+                classpath.jarFiles,
+                customContextXml
+        );
+
+        PreparedConfig prep = new PreparedConfig();
+        prep.tomcatHome = tomcatHome;
+        prep.catalinaBase = catalinaBase;
+        prep.serverXml = patchedServerXml;
+        prep.contextXml = contextXml;
+        prep.contextFileName = contextFileName;
+        prep.classpath = classpath;
+        return prep;
+    }
+
+    private static void generateDevKeystore(File target, String password) {
+        try {
+            File parent = target.getParentFile();
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs();
+            }
+            boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+            String keytoolName = windows ? "keytool.exe" : "keytool";
+            File keytool = new File(new File(System.getProperty("java.home", ""), "bin"), keytoolName);
+            String bin = keytool.isFile() ? keytool.getAbsolutePath() : keytoolName;
+            Process p = new ProcessBuilder(
+                    bin,
+                    "-genkeypair",
+                    "-alias", "tomcat",
+                    "-keyalg", "RSA",
+                    "-keysize", "2048",
+                    "-storetype", "PKCS12",
+                    "-keystore", target.getAbsolutePath(),
+                    "-storepass", password,
+                    "-keypass", password,
+                    "-dname", "CN=localhost, OU=SmartTomcat, O=OpenIDEA, L=Local, ST=Local, C=US",
+                    "-validity", "3650"
+            ).redirectErrorStream(true).start();
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                while (r.readLine() != null) {
+                    // Drain output
+                }
+            }
+            p.waitFor();
+        } catch (Exception e) {
+            System.err.println("[SmartTomcat] Warning: could not auto-generate dev keystore: " + e.getMessage());
+        }
+    }
+
+    static void materializeCatalinaBase(Map<String, Object> spec, PreparedConfig prep) throws IOException {
+        File base = prep.catalinaBase;
+        boolean preserveCustomConf = JsonUtil.bool(spec, "preserveCustomConf", false);
+        boolean deployTomcatApps = JsonUtil.bool(spec, "deployTomcatApps", false);
+        boolean cleanWorkDir = JsonUtil.bool(spec, "cleanWorkDir", false);
+
+        for (String sub : Arrays.asList("conf", "conf/Catalina/localhost", "logs", "temp", "work", "webapps")) {
+            File d = new File(base, sub);
+            if (!d.exists() && !d.mkdirs()) {
+                throw new IOException("Failed to create CATALINA_BASE directory: " + d);
+            }
+        }
+
+        File targetConf = new File(base, "conf");
+        if (!preserveCustomConf || !new File(targetConf, "server.xml").isFile()) {
+            FileUtil.copyDirectory(new File(prep.tomcatHome, "conf"), targetConf);
+        }
+
+        File localhostDir = new File(base, "conf/Catalina/localhost");
+        if (!deployTomcatApps && localhostDir.isDirectory()) {
+            File[] existing = localhostDir.listFiles();
+            if (existing != null) {
+                for (File f : existing) {
+                    if (f.isFile() && f.getName().toLowerCase(Locale.ROOT).endsWith(".xml")) {
+                        f.delete();
+                    }
+                }
+            }
+        }
+        if (deployTomcatApps) {
+            File srcWebapps = new File(prep.tomcatHome, "webapps");
+            if (srcWebapps.isDirectory()) {
+                FileUtil.copyDirectory(srcWebapps, new File(base, "webapps"));
+            }
+        }
+
+        if (cleanWorkDir) {
+            FileUtil.deleteContents(new File(base, "work"));
+        }
+
+        FileUtil.writeText(new File(base, "conf/server.xml"), prep.serverXml);
+        FileUtil.writeText(new File(localhostDir, prep.contextFileName), prep.contextXml);
+    }
+
+    private static String resolveBuildMode(String mode, String projectRoot) {
+        if ("maven-compile".equals(mode) || "gradle-classes".equals(mode)) {
+            return mode;
+        }
+        if ("auto".equals(mode) && projectRoot != null && !projectRoot.isEmpty()) {
+            File root = new File(projectRoot);
+            if (new File(root, "pom.xml").isFile()) {
+                return "maven-compile";
+            }
+            if (new File(root, "build.gradle").isFile() || new File(root, "build.gradle.kts").isFile()) {
+                return "gradle-classes";
+            }
+        }
+        return "none";
+    }
+
+    private static String runBeforeLaunchBuild(
+            String mode,
+            String projectRoot,
+            String modulePath,
+            StringBuilder captured) throws Exception {
+        if (projectRoot == null || projectRoot.isEmpty()) {
+            return "";
+        }
+        File root = new File(projectRoot);
+        if (!root.isDirectory()) {
+            return "";
+        }
+        boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        List<String> cmd = new ArrayList<String>();
+        if ("maven-compile".equals(mode)) {
+            File wrapper = new File(root, windows ? "mvnw.cmd" : "mvnw");
+            if (wrapper.isFile()) {
+                if (windows) {
+                    cmd.add("cmd");
+                    cmd.add("/c");
+                    cmd.add(wrapper.getAbsolutePath());
+                } else {
+                    cmd.add(wrapper.canExecute() ? wrapper.getAbsolutePath() : "sh");
+                    if (!wrapper.canExecute()) {
+                        cmd.add(wrapper.getAbsolutePath());
+                    }
+                }
+            } else {
+                cmd.add(windows ? "mvn.cmd" : "mvn");
+            }
+            if (modulePath != null && !modulePath.isEmpty() && !".".equals(modulePath)) {
+                cmd.add("-pl");
+                cmd.add(modulePath);
+                cmd.add("-am");
+            }
+            cmd.add("compile");
+        } else if ("gradle-classes".equals(mode)) {
+            File wrapper = new File(root, windows ? "gradlew.bat" : "gradlew");
+            if (wrapper.isFile()) {
+                if (windows) {
+                    cmd.add("cmd");
+                    cmd.add("/c");
+                    cmd.add(wrapper.getAbsolutePath());
+                } else {
+                    cmd.add(wrapper.canExecute() ? wrapper.getAbsolutePath() : "sh");
+                    if (!wrapper.canExecute()) {
+                        cmd.add(wrapper.getAbsolutePath());
+                    }
+                }
+            } else {
+                cmd.add(windows ? "gradle.bat" : "gradle");
+            }
+            cmd.add("classes");
+        } else {
+            return "";
+        }
+
+        String cmdLine = joinArgs(cmd);
+        if (captured == null) {
+            System.out.println("[SmartTomcat] Before launch build: " + cmdLine);
+        }
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(root);
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (captured != null) {
+                    captured.append(line).append('\n');
+                } else {
+                    System.out.println(line);
+                }
+            }
+        }
+        int exit = p.waitFor();
+        if (exit != 0) {
+            throw new IllegalStateException("Before-launch build failed with exit code " + exit
+                    + (captured != null && captured.length() > 0 ? ":\n" + captured : ""));
+        }
+        return cmdLine;
+    }
+
+    static void sendShutdownWithRetry(String host, int port, String command, long retryMs) throws IOException {
+        long deadline = System.currentTimeMillis() + retryMs;
+        while (true) {
+            try {
+                sendShutdown(host, port, command);
+                return;
+            } catch (IOException e) {
+                if (System.currentTimeMillis() >= deadline) {
+                    throw e;
+                }
+                try {
+                    Thread.sleep(250L);
+                } catch (InterruptedException ignored) {
+                    throw e;
+                }
+            }
+        }
+    }
+
+    static void sendShutdown(String host, int port, String command) throws IOException {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(host, port), 3000);
+            OutputStream out = socket.getOutputStream();
+            out.write((command + "\r\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        }
+    }
+
+    private static void sendShutdownQuietly(String host, int port, String command) {
+        try {
+            sendShutdown(host, port, command);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String findJavaBinary(String jreHome) {
+        boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+        String exe = windows ? "java.exe" : "java";
+        if (jreHome != null && !jreHome.trim().isEmpty()) {
+            File candidate = new File(new File(jreHome.trim(), "bin"), exe);
+            if (candidate.isFile()) {
+                return candidate.getAbsolutePath();
+            }
+        }
+        File current = new File(new File(System.getProperty("java.home", ""), "bin"), exe);
+        return current.isFile() ? current.getAbsolutePath() : exe;
+    }
+
+    private static boolean isJava9OrNewer(String javaBin) {
+        try {
+            Process p = new ProcessBuilder(javaBin, "-version").redirectErrorStream(true).start();
+            try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line = r.readLine();
+                p.waitFor();
+                if (line != null && !line.contains("\"1.")) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private static Map<String, Object> readSpec(String specPath) throws IOException {
+        File f = new File(specPath);
+        if (!f.isFile()) {
+            throw new IllegalArgumentException("Launch spec file not found: " + specPath);
+        }
+        return JsonUtil.parseObject(FileUtil.readText(f));
+    }
+
+    private static Map<String, String> parseArgs(String[] args) {
+        Map<String, String> out = new LinkedHashMap<String, String>();
+        for (int i = 0; i < args.length; i++) {
+            String a = args[i];
+            if (a.startsWith("--")) {
+                String key = a.substring(2);
+                int eq = key.indexOf('=');
+                if (eq >= 0) {
+                    out.put(key.substring(0, eq), key.substring(eq + 1));
+                } else if (i + 1 < args.length && !args[i + 1].startsWith("--")) {
+                    out.put(key, args[++i]);
+                } else {
+                    out.put(key, "true");
+                }
+            }
+        }
+        return out;
+    }
+
+    private static String requireFlag(Map<String, String> flags, String key) {
+        String val = flags.get(key);
+        if (val == null || val.trim().isEmpty()) {
+            throw new IllegalArgumentException("Missing required --" + key + " flag");
+        }
+        return val.trim();
+    }
+
+    private static String requireStr(Map<String, Object> map, String key) {
+        String val = JsonUtil.str(map, key, "").trim();
+        if (val.isEmpty()) {
+            throw new IllegalArgumentException("Missing required field: " + key);
+        }
+        return val;
+    }
+
+    private static String canonicalOrRaw(String path) {
+        if (path == null || path.isEmpty()) {
+            return "";
+        }
+        try {
+            return new File(path).getCanonicalPath();
+        } catch (Exception ignored) {
+            return path;
+        }
+    }
+
+    private static String joinArgs(List<String> args) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < args.size(); i++) {
+            if (i > 0) {
+                sb.append(' ');
+            }
+            sb.append(args.get(i));
+        }
+        return sb.toString();
+    }
+
+    private static void fail(String message) {
+        System.err.println("[SmartTomcat] Error: " + message);
+        System.exit(1);
+    }
+
+    public static final class PreparedConfig {
+        public File tomcatHome;
+        public File catalinaBase;
+        public String serverXml;
+        public String contextXml;
+        public String contextFileName;
+        public ClasspathResolver.Result classpath;
+    }
+}

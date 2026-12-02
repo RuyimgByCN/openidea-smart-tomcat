@@ -1,0 +1,10 @@
+/dist/
+/web/
+/launcher/
+/launcher-src/build/
+/target/
+/web-src/node_modules/
+/web-src/.vite/
+*.oiplugin
+*.key
+.DS_Store

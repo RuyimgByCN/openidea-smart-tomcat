@@ -1,0 +1,411 @@
+use crate::model::{
+    BuildResult, ClasspathResult, LaunchSpec, LogsResult, MaterializeResult, PreviewResult,
+    ProbeResult, RunningSession, SmartTomcatConfig, TomcatServer, parse_vm_options,
+    sanitize_config_id, stable_hash_hex,
+};
+use openidea_plugin::host::Command;
+use openidea_plugin::{Error, Project, host};
+
+pub static LAUNCHER_JAR: &[u8] = include_bytes!("../launcher/smart-tomcat-launcher.jar");
+const LAUNCHER_JAR_NAME: &str = "smart-tomcat-launcher-0.1.0.jar";
+
+pub fn join_host_path(dir: &str, name: &str) -> String {
+    let sep = if is_windows_path(dir) { '\\' } else { '/' };
+    let trimmed = dir.trim_end_matches(['/', '\\']);
+    format!("{trimmed}{sep}{name}")
+}
+
+pub fn is_windows_path(path: &str) -> bool {
+    path.contains('\\')
+        || (path.as_bytes().len() >= 2
+            && path.as_bytes()[0].is_ascii_alphabetic()
+            && path.as_bytes()[1] == b':')
+}
+
+pub fn default_catalina_base(plugin_dir: &str, project_root: &str, config_id: &str) -> String {
+    let sep = if is_windows_path(plugin_dir) { '\\' } else { '/' };
+    let trimmed = plugin_dir.trim_end_matches(['/', '\\']);
+    let hash = stable_hash_hex(project_root);
+    let safe_id = sanitize_config_id(config_id);
+    format!("{trimmed}{sep}catalina-base{sep}{hash}-{safe_id}")
+}
+
+pub fn effective_catalina_base(
+    plugin_dir: &str,
+    cfg: &SmartTomcatConfig,
+    project_root: &str,
+) -> String {
+    let custom = cfg.catalina_base.trim();
+    if custom.is_empty() {
+        default_catalina_base(plugin_dir, project_root, &cfg.id)
+    } else if is_absolute_path(custom) || project_root.is_empty() {
+        custom.to_owned()
+    } else {
+        join_host_path(project_root, custom)
+    }
+}
+
+fn is_absolute_path(path: &str) -> bool {
+    path.starts_with('/') || is_windows_path(path)
+}
+
+pub fn ensure_launcher_jar() -> Result<(String, String), Error> {
+    let dir = host::fs::plugin_dir()?;
+    let jar_path = join_host_path(&dir, LAUNCHER_JAR_NAME);
+    let needs_write = match host::fs::stat(&jar_path) {
+        Ok(stat) => stat.size != LAUNCHER_JAR.len() as u64,
+        Err(_) => true,
+    };
+    if needs_write {
+        host::fs::write_bytes(&jar_path, LAUNCHER_JAR)?;
+    }
+    Ok((dir, jar_path))
+}
+
+pub fn write_launch_spec(plugin_dir: &str, spec: &LaunchSpec) -> Result<String, Error> {
+    let hash = stable_hash_hex(&spec.project_root);
+    let safe_id = sanitize_config_id(&spec.config_id);
+    let file_name = format!("spec-{hash}-{safe_id}.json");
+    let spec_path = join_host_path(plugin_dir, &file_name);
+    let payload = serde_json::to_string_pretty(spec)
+        .map_err(|e| Error::Failed(format!("Failed to serialize launch spec: {e}")))?;
+    host::fs::write_file(&spec_path, &payload)?;
+    Ok(spec_path)
+}
+
+pub fn build_java_boot_args(
+    launcher_jar: &str,
+    server: &TomcatServer,
+    cfg: &SmartTomcatConfig,
+    catalina_base: &str,
+    spec_path: &str,
+) -> Vec<String> {
+    let cp_sep = if is_windows_path(launcher_jar) || is_windows_path(&server.tomcat_home) {
+        ";"
+    } else {
+        ":"
+    };
+    let bootstrap_jar = join_host_path(&join_host_path(&server.tomcat_home, "bin"), "bootstrap.jar");
+    let juli_jar = join_host_path(&join_host_path(&server.tomcat_home, "bin"), "tomcat-juli.jar");
+    let classpath = format!("{launcher_jar}{cp_sep}{bootstrap_jar}{cp_sep}{juli_jar}");
+
+    let temp_dir = join_host_path(catalina_base, "temp");
+    let logging_props = join_host_path(&join_host_path(catalina_base, "conf"), "logging.properties");
+
+    let mut args = vec![
+        "-XX:+IgnoreUnrecognizedVMOptions".to_owned(),
+        "--add-opens=java.base/java.lang=ALL-UNNAMED".to_owned(),
+        "--add-opens=java.base/java.io=ALL-UNNAMED".to_owned(),
+        "--add-opens=java.base/java.util=ALL-UNNAMED".to_owned(),
+        "--add-opens=java.base/java.util.concurrent=ALL-UNNAMED".to_owned(),
+        "--add-opens=java.rmi/sun.rmi.transport=ALL-UNNAMED".to_owned(),
+    ];
+
+    let mut vm_opts = parse_vm_options(&cfg.vm_options);
+    if vm_opts.len() > 160 {
+        vm_opts.truncate(160);
+    }
+    for opt in vm_opts {
+        if !opt.is_empty() && opt.len() <= 4096 && !opt.contains('\0') {
+            args.push(opt);
+        }
+    }
+
+    args.push(format!("-Dcatalina.home={}", server.tomcat_home));
+    args.push(format!("-Dcatalina.base={catalina_base}"));
+    args.push(format!("-Djava.io.tmpdir={temp_dir}"));
+    args.push(format!("-Djava.util.logging.config.file={logging_props}"));
+    args.push("-Djava.util.logging.manager=org.apache.juli.ClassLoaderLogManager".to_owned());
+    args.push("-cp".to_owned());
+    args.push(classpath);
+    args.push("io.openidea.smarttomcat.SmartTomcatLauncher".to_owned());
+    args.push("--action".to_owned());
+    args.push("boot".to_owned());
+    args.push("--spec".to_owned());
+    args.push(spec_path.to_owned());
+    args
+}
+
+pub fn probe_server(tomcat_home: &str, project: Option<&Project>) -> Result<ProbeResult, Error> {
+    let (_, jar_path) = ensure_launcher_jar()?;
+    let cmd = Command::new("java")
+        .arg("-cp")
+        .arg(&jar_path)
+        .arg("io.openidea.smarttomcat.SmartTomcatLauncher")
+        .arg("--action")
+        .arg("probe")
+        .arg("--tomcat-home")
+        .arg(tomcat_home);
+    let out = host::run_command(&cmd, project, None)?;
+    if out.status != Some(0) {
+        let msg = non_empty_error(&out.stderr, &out.stdout, "Failed to probe Tomcat directory");
+        return Err(Error::Failed(msg));
+    }
+    serde_json::from_str::<ProbeResult>(out.stdout.trim())
+        .map_err(|e| Error::Failed(format!("Invalid probe JSON: {e}")))
+}
+
+pub fn detect_servers(project: Option<&Project>) -> Result<Vec<ProbeResult>, Error> {
+    let (_, jar_path) = ensure_launcher_jar()?;
+    let cmd = Command::new("java")
+        .arg("-cp")
+        .arg(&jar_path)
+        .arg("io.openidea.smarttomcat.SmartTomcatLauncher")
+        .arg("--action")
+        .arg("detect");
+    let out = host::run_command(&cmd, project, None)?;
+    if out.status != Some(0) {
+        let msg = non_empty_error(&out.stderr, &out.stdout, "Failed to detect Tomcat servers");
+        return Err(Error::Failed(msg));
+    }
+    serde_json::from_str::<Vec<ProbeResult>>(out.stdout.trim())
+        .map_err(|e| Error::Failed(format!("Invalid detect JSON: {e}")))
+}
+
+pub fn resolve_classpath(spec: &LaunchSpec, project: Option<&Project>) -> Result<ClasspathResult, Error> {
+    let (plugin_dir, jar_path) = ensure_launcher_jar()?;
+    let spec_path = write_launch_spec(&plugin_dir, spec)?;
+    let cmd = Command::new("java")
+        .arg("-cp")
+        .arg(&jar_path)
+        .arg("io.openidea.smarttomcat.SmartTomcatLauncher")
+        .arg("--action")
+        .arg("resolve-classpath")
+        .arg("--spec")
+        .arg(&spec_path);
+    let out = host::run_command(&cmd, project, None)?;
+    if out.status != Some(0) {
+        let msg = non_empty_error(&out.stderr, &out.stdout, "Failed to resolve classpath");
+        return Err(Error::Failed(msg));
+    }
+    serde_json::from_str::<ClasspathResult>(out.stdout.trim())
+        .map_err(|e| Error::Failed(format!("Invalid classpath JSON: {e}")))
+}
+
+pub fn preview_config(spec: &LaunchSpec, project: Option<&Project>) -> Result<PreviewResult, Error> {
+    let (plugin_dir, jar_path) = ensure_launcher_jar()?;
+    let spec_path = write_launch_spec(&plugin_dir, spec)?;
+    let cmd = Command::new("java")
+        .arg("-cp")
+        .arg(&jar_path)
+        .arg("io.openidea.smarttomcat.SmartTomcatLauncher")
+        .arg("--action")
+        .arg("preview")
+        .arg("--spec")
+        .arg(&spec_path);
+    let out = host::run_command(&cmd, project, None)?;
+    if out.status != Some(0) {
+        let msg = non_empty_error(&out.stderr, &out.stdout, "Failed to generate Tomcat preview");
+        return Err(Error::Failed(msg));
+    }
+    serde_json::from_str::<PreviewResult>(out.stdout.trim())
+        .map_err(|e| Error::Failed(format!("Invalid preview JSON: {e}")))
+}
+
+pub fn materialize_config(spec: &LaunchSpec, project: Option<&Project>) -> Result<MaterializeResult, Error> {
+    let (plugin_dir, jar_path) = ensure_launcher_jar()?;
+    let spec_path = write_launch_spec(&plugin_dir, spec)?;
+    let cmd = Command::new("java")
+        .arg("-cp")
+        .arg(&jar_path)
+        .arg("io.openidea.smarttomcat.SmartTomcatLauncher")
+        .arg("--action")
+        .arg("materialize")
+        .arg("--spec")
+        .arg(&spec_path);
+    let out = host::run_command(&cmd, project, None)?;
+    if out.status != Some(0) {
+        let msg = non_empty_error(&out.stderr, &out.stdout, "Failed to materialize CATALINA_BASE");
+        return Err(Error::Failed(msg));
+    }
+    serde_json::from_str::<MaterializeResult>(out.stdout.trim())
+        .map_err(|e| Error::Failed(format!("Invalid materialize JSON: {e}")))
+}
+
+pub fn build_module(spec: &LaunchSpec, project: Option<&Project>) -> Result<BuildResult, Error> {
+    let (plugin_dir, jar_path) = ensure_launcher_jar()?;
+    let spec_path = write_launch_spec(&plugin_dir, spec)?;
+    let cmd = Command::new("java")
+        .arg("-cp")
+        .arg(&jar_path)
+        .arg("io.openidea.smarttomcat.SmartTomcatLauncher")
+        .arg("--action")
+        .arg("build")
+        .arg("--spec")
+        .arg(&spec_path);
+    let out = host::run_command(&cmd, project, None)?;
+    if out.status != Some(0) {
+        let msg = non_empty_error(&out.stderr, &out.stdout, "Module build failed");
+        return Err(Error::Failed(msg));
+    }
+    serde_json::from_str::<BuildResult>(out.stdout.trim())
+        .map_err(|e| Error::Failed(format!("Invalid build JSON: {e}")))
+}
+
+pub fn stop_server(
+    admin_port: u16,
+    wait_port: Option<u16>,
+    project: Option<&Project>,
+) -> Result<(), Error> {
+    let (_, jar_path) = ensure_launcher_jar()?;
+    let mut cmd = Command::new("java")
+        .arg("-cp")
+        .arg(&jar_path)
+        .arg("io.openidea.smarttomcat.SmartTomcatLauncher")
+        .arg("--action")
+        .arg("stop")
+        .arg("--admin-port")
+        .arg(&admin_port.to_string());
+    if let Some(wp) = wait_port.filter(|&p| p > 0) {
+        cmd = cmd.arg("--wait-port").arg(&wp.to_string());
+    }
+    let out = host::run_command(&cmd, project, None)?;
+    if out.status != Some(0) {
+        let msg = non_empty_error(&out.stderr, &out.stdout, "Failed to send Tomcat SHUTDOWN");
+        return Err(Error::Failed(msg));
+    }
+    Ok(())
+}
+
+pub fn clean_cache(catalina_base: &str, project: Option<&Project>) -> Result<(), Error> {
+    let (_, jar_path) = ensure_launcher_jar()?;
+    let cmd = Command::new("java")
+        .arg("-cp")
+        .arg(&jar_path)
+        .arg("io.openidea.smarttomcat.SmartTomcatLauncher")
+        .arg("--action")
+        .arg("clean")
+        .arg("--catalina-base")
+        .arg(catalina_base);
+    let out = host::run_command(&cmd, project, None)?;
+    if out.status != Some(0) {
+        let msg = non_empty_error(&out.stderr, &out.stdout, "Failed to clean Tomcat cache");
+        return Err(Error::Failed(msg));
+    }
+    Ok(())
+}
+
+pub fn read_logs(
+    catalina_base: &str,
+    file: Option<&str>,
+    tail: u32,
+    clear: bool,
+    project: Option<&Project>,
+) -> Result<LogsResult, Error> {
+    let (_, jar_path) = ensure_launcher_jar()?;
+    let mut cmd = Command::new("java")
+        .arg("-cp")
+        .arg(&jar_path)
+        .arg("io.openidea.smarttomcat.SmartTomcatLauncher")
+        .arg("--action")
+        .arg("read-logs")
+        .arg("--catalina-base")
+        .arg(catalina_base)
+        .arg("--tail")
+        .arg(&tail.to_string());
+    if let Some(f) = file.filter(|s| !s.trim().is_empty()) {
+        cmd = cmd.arg("--file").arg(f);
+    }
+    if clear {
+        cmd = cmd.arg("--clear").arg("true");
+    }
+    let out = host::run_command(&cmd, project, None)?;
+    if out.status != Some(0) {
+        let msg = non_empty_error(&out.stderr, &out.stdout, "Failed to read Tomcat logs");
+        return Err(Error::Failed(msg));
+    }
+    serde_json::from_str::<LogsResult>(out.stdout.trim())
+        .map_err(|e| Error::Failed(format!("Invalid logs JSON: {e}")))
+}
+
+pub fn format_running_status_summary(sessions: &[RunningSession]) -> String {
+    match sessions.len() {
+        0 => "SmartTomcat".to_owned(),
+        1 => {
+            let s = &sessions[0];
+            let port = if s.ssl_enabled { s.ssl_port } else { s.http_port };
+            format!("Tomcat :{}", port)
+        }
+        n => format!("Tomcat ({n} running)"),
+    }
+}
+
+fn non_empty_error(stderr: &str, stdout: &str, fallback: &str) -> String {
+    let err = stderr.trim();
+    if !err.is_empty() {
+        return err.to_owned();
+    }
+    let out = stdout.trim();
+    if !out.is_empty() {
+        return out.to_owned();
+    }
+    fallback.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn builds_unix_and_windows_boot_args() {
+        let server = TomcatServer {
+            id: "t10".into(),
+            name: "Tomcat 10.1".into(),
+            tomcat_home: "/opt/tomcat10".into(),
+            version: "10.1.28".into(),
+            major_version: 10,
+            is_tomee: false,
+            default_http_port: 8080,
+            default_admin_port: 8005,
+            is_default: true,
+        };
+        let cfg = SmartTomcatConfig {
+            id: "demo".into(),
+            name: "Demo".into(),
+            project_root: "/proj".into(),
+            server_id: "t10".into(),
+            catalina_base: String::new(),
+            deployment_dir: "src/main/webapp".into(),
+            module_path: ".".into(),
+            context_path: "/demo".into(),
+            http_port: 8080,
+            admin_port: 8005,
+            ajp_enabled: false,
+            ajp_port: 8009,
+            ssl_port: 8443,
+            ssl_enabled: false,
+            ssl_keystore_path: String::new(),
+            ssl_keystore_pass: String::new(),
+            uri_encoding: "UTF-8".into(),
+            vm_options: "-Xmx512m".into(),
+            env_vars: BTreeMap::new(),
+            pass_parent_envs: true,
+            extra_classpath: vec![],
+            context_xml_path: String::new(),
+            reloadable: true,
+            allow_linking: false,
+            caching_allowed: true,
+            cache_max_size: 102400,
+            open_browser: false,
+            deploy_tomcat_apps: false,
+            clean_work_dir: false,
+            include_provided: false,
+            preserve_custom_conf: false,
+            jre_home: String::new(),
+            before_launch_build: Default::default(),
+        };
+        let args = build_java_boot_args(
+            "/data/smart-tomcat-launcher-0.1.0.jar",
+            &server,
+            &cfg,
+            "/data/catalina-base/abc-demo",
+            "/data/spec-abc-demo.json",
+        );
+        assert!(args.contains(&"-Xmx512m".to_owned()));
+        assert!(args.contains(&"-Dcatalina.home=/opt/tomcat10".to_owned()));
+        assert!(args.contains(&"-Dcatalina.base=/data/catalina-base/abc-demo".to_owned()));
+        assert!(args.contains(&"io.openidea.smarttomcat.SmartTomcatLauncher".to_owned()));
+        assert!(args.iter().any(|a| a.contains(':') && a.contains("bootstrap.jar")));
+    }
+}

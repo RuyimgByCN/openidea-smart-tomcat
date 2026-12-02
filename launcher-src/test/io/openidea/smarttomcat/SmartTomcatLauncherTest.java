@@ -1,0 +1,319 @@
+package io.openidea.smarttomcat;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+/**
+ * Self-tests for the SmartTomcat pure-Java 8 launcher.
+ */
+public final class SmartTomcatLauncherTest {
+
+    public static void main(String[] args) throws Exception {
+        testJsonRoundTrip();
+        testServerProbeAndTomeeDetection();
+        testXmlPatchingAjpSslAndContextOptions();
+        testClasspathResolver();
+        testMaterializeAndCleanSafetyGuard();
+        testTcpShutdownAndPortRelease();
+        System.out.println("All SmartTomcatLauncherTest assertions passed.");
+    }
+
+    private static void testJsonRoundTrip() {
+        Map<String, Object> obj = new LinkedHashMap<String, Object>();
+        obj.put("name", "Tomcat \"10\"");
+        obj.put("port", Integer.valueOf(8080));
+        obj.put("enabled", Boolean.TRUE);
+        obj.put("list", Arrays.asList("a", "b"));
+        String json = JsonUtil.stringify(obj);
+        Map<String, Object> parsed = JsonUtil.parseObject(json);
+        assertEq("Tomcat \"10\"", JsonUtil.str(parsed, "name", ""));
+        assertEq(8080, JsonUtil.integer(parsed, "port", 0));
+        assertTrue(JsonUtil.bool(parsed, "enabled", false));
+        assertEq(Arrays.asList("a", "b"), JsonUtil.stringList(parsed, "list"));
+    }
+
+    private static void testServerProbeAndTomeeDetection() throws Exception {
+        File tmp = Files.createTempDirectory("smart-tomcat-probe-test").toFile();
+        try {
+            File bin = new File(tmp, "bin");
+            File conf = new File(tmp, "conf");
+            File lib = new File(tmp, "lib");
+            bin.mkdirs();
+            conf.mkdirs();
+            lib.mkdirs();
+
+            FileUtil.writeText(new File(bin, "bootstrap.jar"), "stub");
+            FileUtil.writeText(new File(conf, "server.xml"),
+                    "<Server port=\"8005\" shutdown=\"SHUTDOWN\">"
+                            + "<Service name=\"Catalina\">"
+                            + "<Connector port=\"8080\" protocol=\"HTTP/1.1\"/>"
+                            + "<Connector port=\"8443\" protocol=\"HTTP/1.1\" SSLEnabled=\"true\" scheme=\"https\"/>"
+                            + "<Connector port=\"8009\" protocol=\"AJP/1.3\"/>"
+                            + "</Service></Server>");
+
+            try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(new File(lib, "catalina.jar")))) {
+                zos.putNextEntry(new ZipEntry("org/apache/catalina/util/ServerInfo.properties"));
+                zos.write("server.info=Apache Tomcat/10.1.28\nserver.number=10.1.28.0\n".getBytes(StandardCharsets.UTF_8));
+                zos.closeEntry();
+            }
+
+            Map<String, Object> info = ServerDetector.probe(tmp);
+            assertEq("10.1.28", JsonUtil.str(info, "version", ""));
+            assertEq("Tomcat 10.1.28", JsonUtil.str(info, "name", ""));
+            assertEq(10, JsonUtil.integer(info, "majorVersion", 0));
+            assertEq(false, JsonUtil.bool(info, "isTomee", true));
+            assertEq(8080, JsonUtil.integer(info, "defaultHttpPort", 0));
+            assertEq(8005, JsonUtil.integer(info, "defaultAdminPort", 0));
+            assertEq(8443, JsonUtil.integer(info, "defaultHttpsPort", 0));
+            assertEq(8009, JsonUtil.integer(info, "defaultAjpPort", 0));
+
+            FileUtil.writeText(new File(lib, "tomee-catalina-9.1.0.jar"), "stub");
+            Map<String, Object> tomeeInfo = ServerDetector.probe(tmp);
+            assertEq(true, JsonUtil.bool(tomeeInfo, "isTomee", false));
+        } finally {
+            FileUtil.deleteRecursively(tmp);
+        }
+    }
+
+    private static void testXmlPatchingAjpSslAndContextOptions() throws Exception {
+        // Default Tomcat server.xml has no uncommented SSL or AJP connector; verify insertion for Tomcat 9+ and Tomcat 7
+        String rawServer = "<Server port=\"8005\" shutdown=\"SHUTDOWN\">"
+                + "<Service name=\"Catalina\">"
+                + "<Connector port=\"8080\" protocol=\"HTTP/1.1\"/>"
+                + "<Engine name=\"Catalina\" defaultHost=\"localhost\"/>"
+                + "</Service></Server>";
+
+        String patched9 = TomcatXmlUtil.patchServerXml(
+                rawServer,
+                9090,
+                9005,
+                true,
+                9009,
+                true,
+                9443,
+                "/tmp/dev.p12",
+                "secret",
+                "PKCS12",
+                10,
+                "UTF-8"
+        );
+        assertTrue(patched9.contains("port=\"9005\""));
+        assertTrue(patched9.contains("port=\"9090\""));
+        assertTrue(patched9.contains("AJP/1.3"));
+        assertTrue(patched9.contains("port=\"9009\""));
+        assertTrue(patched9.contains("SSLEnabled=\"true\""));
+        assertTrue(patched9.contains("SSLHostConfig"));
+        assertTrue(patched9.contains("certificateKeystoreFile=\"/tmp/dev.p12\""));
+
+        String patched7 = TomcatXmlUtil.patchServerXml(
+                rawServer,
+                8080,
+                8005,
+                false,
+                8009,
+                true,
+                8443,
+                "/tmp/dev.jks",
+                "changeit",
+                "JKS",
+                7,
+                "UTF-8"
+        );
+        assertTrue(patched7.contains("keystoreFile=\"/tmp/dev.jks\""));
+        assertTrue(!patched7.contains("AJP/1.3"));
+
+        assertEq("ROOT", TomcatXmlUtil.contextXmlBaseName("/"));
+        assertEq("demo", TomcatXmlUtil.contextXmlBaseName("/demo"));
+        assertEq("api#v1", TomcatXmlUtil.contextXmlBaseName("/api/v1/"));
+
+        File tmp = Files.createTempDirectory("smart-tomcat-xml-test").toFile();
+        try {
+            File metaCtx = new File(tmp, "context.xml");
+            FileUtil.writeText(metaCtx,
+                    "<Context crossContext=\"true\"><Resource name=\"jdbc/app\" auth=\"Container\"/></Context>");
+
+            String ctx9 = TomcatXmlUtil.buildContextXml(
+                    9,
+                    "/demo",
+                    "/tmp/webapp",
+                    true,
+                    true,
+                    false,
+                    204800,
+                    Arrays.asList("/tmp/target/classes"),
+                    Arrays.asList("/tmp/repo/spring-web-6.1.0.jar"),
+                    metaCtx
+            );
+            assertTrue(ctx9.contains("crossContext=\"true\""));
+            assertTrue(ctx9.contains("jdbc/app"));
+            assertTrue(ctx9.contains("StandardRoot"));
+            assertTrue(ctx9.contains("allowLinking=\"true\""));
+            assertTrue(ctx9.contains("cachingAllowed=\"false\""));
+            assertTrue(ctx9.contains("cacheMaxSize=\"204800\""));
+            assertTrue(ctx9.contains("DirResourceSet"));
+            assertTrue(ctx9.contains("FileResourceSet"));
+
+            String ctx7 = TomcatXmlUtil.buildContextXml(
+                    7,
+                    "/",
+                    "/tmp/webapp",
+                    false,
+                    true,
+                    true,
+                    51200,
+                    Arrays.asList("/tmp/target/classes"),
+                    Arrays.asList("/tmp/repo/a.jar"),
+                    null
+            );
+            assertTrue(ctx7.contains("VirtualWebappLoader"));
+            assertTrue(ctx7.contains("VirtualDirContext"));
+            assertTrue(ctx7.contains("allowLinking=\"true\""));
+            assertTrue(ctx7.contains("cacheMaxSize=\"51200\""));
+            assertTrue(!ctx7.contains("path=\"/\""));
+        } finally {
+            FileUtil.deleteRecursively(tmp);
+        }
+    }
+
+    private static void testClasspathResolver() throws Exception {
+        File tmp = Files.createTempDirectory("smart-tomcat-cp-test").toFile();
+        try {
+            File mod = new File(tmp, "web-app");
+            File classes = new File(mod, "target/classes");
+            File targetDep = new File(mod, "target/dependency");
+            File deploy = new File(mod, "src/main/webapp");
+            File webInfLib = new File(deploy, "WEB-INF/lib");
+            File extraDir = new File(tmp, "extra-classes");
+            classes.mkdirs();
+            targetDep.mkdirs();
+            webInfLib.mkdirs();
+            extraDir.mkdirs();
+
+            FileUtil.writeText(new File(webInfLib, "bundled.jar"), "jar");
+            FileUtil.writeText(new File(targetDep, "dep-copied.jar"), "jar");
+            File extraJar = new File(tmp, "custom.jar");
+            FileUtil.writeText(extraJar, "jar");
+
+            Map<String, Object> spec = new LinkedHashMap<String, Object>();
+            spec.put("projectRoot", tmp.getAbsolutePath());
+            spec.put("modulePath", "web-app");
+            spec.put("deploymentDir", "web-app/src/main/webapp");
+            spec.put("extraClasspath", Arrays.asList(extraDir.getAbsolutePath(), extraJar.getAbsolutePath()));
+            spec.put("includeProvided", Boolean.FALSE);
+
+            ClasspathResolver.Result res = ClasspathResolver.resolve(spec);
+            assertTrue(res.classesDirs.contains(classes.getCanonicalPath()));
+            assertTrue(res.classesDirs.contains(extraDir.getCanonicalPath()));
+            assertTrue(res.jarFiles.contains(new File(webInfLib, "bundled.jar").getCanonicalPath()));
+            assertTrue(res.jarFiles.contains(new File(targetDep, "dep-copied.jar").getCanonicalPath()));
+            assertTrue(res.jarFiles.contains(extraJar.getCanonicalPath()));
+        } finally {
+            FileUtil.deleteRecursively(tmp);
+        }
+    }
+
+    private static void testMaterializeAndCleanSafetyGuard() throws Exception {
+        File tmp = Files.createTempDirectory("smart-tomcat-clean-test").toFile();
+        try {
+            File fakeHome = new File(tmp, "home");
+            new File(fakeHome, "bin").mkdirs();
+            new File(fakeHome, "conf").mkdirs();
+            new File(fakeHome, "work").mkdirs();
+            FileUtil.writeText(new File(fakeHome, "bin/bootstrap.jar"), "stub");
+            FileUtil.writeText(new File(fakeHome, "conf/server.xml"),
+                    "<Server port=\"8005\" shutdown=\"SHUTDOWN\"><Service name=\"Catalina\"><Connector port=\"8080\" protocol=\"HTTP/1.1\"/></Service></Server>");
+
+            boolean rejected = false;
+            try {
+                SmartTomcatLauncher.cleanCatalinaBaseDirs(fakeHome);
+            } catch (IllegalArgumentException expected) {
+                rejected = true;
+            }
+            assertTrue(rejected);
+
+            File webapp = new File(tmp, "webapp");
+            webapp.mkdirs();
+            File base = new File(tmp, "base");
+
+            Map<String, Object> spec = new LinkedHashMap<String, Object>();
+            spec.put("tomcatHome", fakeHome.getAbsolutePath());
+            spec.put("catalinaBase", base.getAbsolutePath());
+            spec.put("projectRoot", tmp.getAbsolutePath());
+            spec.put("deploymentDir", webapp.getAbsolutePath());
+            spec.put("contextPath", "/shop");
+            spec.put("httpPort", Integer.valueOf(8088));
+            spec.put("adminPort", Integer.valueOf(8008));
+            spec.put("ajpEnabled", Boolean.TRUE);
+            spec.put("ajpPort", Integer.valueOf(8019));
+            spec.put("majorVersion", Integer.valueOf(10));
+
+            SmartTomcatLauncher.PreparedConfig prep = SmartTomcatLauncher.prepareDocuments(spec, false);
+            SmartTomcatLauncher.materializeCatalinaBase(spec, prep);
+            assertTrue(new File(base, "conf/server.xml").isFile());
+            assertTrue(new File(base, "conf/Catalina/localhost/shop.xml").isFile());
+
+            File work = new File(base, "work");
+            File logs = new File(base, "logs");
+            FileUtil.writeText(new File(work, "cached.txt"), "stale");
+            FileUtil.writeText(new File(logs, "catalina.out"), "line1\nline2\nline3\n");
+
+            List<String> files = SmartTomcatLauncher.listLogFiles(logs);
+            assertEq(Arrays.asList("catalina.out"), files);
+            String tail = SmartTomcatLauncher.readTailLines(new File(logs, "catalina.out"), 2);
+            assertEq("line3\n", tail);
+
+            SmartTomcatLauncher.cleanCatalinaBaseDirs(base);
+            assertTrue(!new File(work, "cached.txt").exists());
+            assertTrue(!new File(logs, "catalina.out").exists());
+        } finally {
+            FileUtil.deleteRecursively(tmp);
+        }
+    }
+
+    private static void testTcpShutdownAndPortRelease() throws Exception {
+        final ServerSocket server = new ServerSocket(0);
+        final int port = server.getLocalPort();
+        final String[] received = new String[1];
+        Thread listener = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try (Socket client = server.accept();
+                     BufferedReader reader = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8))) {
+                    received[0] = reader.readLine();
+                } catch (IOException ignored) {
+                }
+            }
+        });
+        listener.start();
+        SmartTomcatLauncher.sendShutdown("127.0.0.1", port, "SHUTDOWN");
+        listener.join(3000);
+        server.close();
+        assertEq("SHUTDOWN", received[0]);
+        assertTrue(SmartTomcatLauncher.waitForPortRelease("127.0.0.1", port, 2000));
+    }
+
+    private static void assertTrue(boolean condition) {
+        if (!condition) {
+            throw new AssertionError("Assertion failed");
+        }
+    }
+
+    private static void assertEq(Object expected, Object actual) {
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new AssertionError("Expected <" + expected + "> but got <" + actual + ">");
+        }
+    }
+}

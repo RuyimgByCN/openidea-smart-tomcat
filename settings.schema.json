@@ -1,0 +1,66 @@
+{
+  "properties": {
+    "language": {
+      "type": "string",
+      "title": "Display language",
+      "description": "UI language for the SmartTomcat panel. Use auto to follow OpenIDEA's UI language.",
+      "enum": ["auto", "en", "zh-CN"],
+      "default": "auto",
+      "group": "General"
+    },
+    "defaultHttpPort": {
+      "type": "integer",
+      "title": "Default HTTP port",
+      "description": "Default HTTP connector port used when creating new SmartTomcat configurations.",
+      "default": 8080,
+      "minimum": 1,
+      "maximum": 65535,
+      "group": "Defaults"
+    },
+    "defaultAdminPort": {
+      "type": "integer",
+      "title": "Default Admin shutdown port",
+      "description": "Default Tomcat shutdown port used when creating new SmartTomcat configurations.",
+      "default": 8005,
+      "minimum": 1,
+      "maximum": 65535,
+      "group": "Defaults"
+    },
+    "defaultVmOptions": {
+      "type": "string",
+      "title": "Default VM options",
+      "description": "Default JVM options appended to newly created SmartTomcat configurations.",
+      "default": "-Dfile.encoding=UTF-8",
+      "group": "Defaults"
+    },
+    "defaultBeforeLaunchBuild": {
+      "type": "string",
+      "title": "Default before-launch build",
+      "description": "Default compilation step before starting Tomcat when creating new configurations.",
+      "enum": ["auto", "none", "maven-compile", "gradle-classes"],
+      "default": "auto",
+      "group": "Defaults"
+    },
+    "autoOpenBrowser": {
+      "type": "boolean",
+      "title": "Open browser after launch by default",
+      "description": "Enable opening the application URL in the system browser for newly created SmartTomcat configurations.",
+      "default": false,
+      "group": "Behavior"
+    },
+    "autoDetectWebapps": {
+      "type": "boolean",
+      "title": "Auto-detect webapp modules",
+      "description": "Scan project modules for WEB-INF/web.xml, Maven WAR modules, and Gradle war plugins automatically.",
+      "default": true,
+      "group": "Behavior"
+    },
+    "consoleHighlighting": {
+      "type": "boolean",
+      "title": "Highlight SmartTomcat console output",
+      "description": "Apply ANSI-free Tomcat SEVERE/WARN/INFO, startup timing, and localhost URL highlights in Run & Debug consoles.",
+      "default": true,
+      "group": "Console"
+    }
+  }
+}

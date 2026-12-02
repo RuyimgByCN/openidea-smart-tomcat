@@ -1,0 +1,295 @@
+id = "ruyimg.smart-tomcat"
+name = "SmartTomcat"
+version = "0.1.0"
+description = "IntelliJ IDEA-style SmartTomcat plugin for OpenIDEA: zero-WAR-packaging local Tomcat runner with virtual classpath & resources mounting (Tomcat 7–11 & TomEE), isolated CATALINA_BASE, auto server detection & IDEA import, live Java Debug & HotSwap, Services tool window, console log highlighting, and WebView configuration panel."
+authors = ["ruyimg"]
+homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat"
+license = "Apache-2.0"
+change-notes = "0.1.0 — Initial release: zero-WAR virtual classpath & resource mounting for Tomcat 7–11 and TomEE, isolated CATALINA_BASE, automatic Tomcat & IntelliJ IDEA SmartTomcat/AppServers detection, native Run/Debug & HotSwap integration, Services tool window with Context XML/Classpath/Logs detail tabs, Status Bar quick switcher, editor & project view quick-run menus, and bilingual EN/zh-CN WebView panel."
+categories = ["frameworks", "tools"]
+icon = "icons/tomcat.svg"
+icon-dark = "icons/tomcat_dark.svg"
+engines.openidea = "^1.14"
+wasm = "dist/plugin.wasm"
+activation = [
+  "on-view:smart-tomcat",
+  "on-view:smart-tomcat-services",
+  "on-command:*",
+  "on-file:**/WEB-INF/web.xml",
+  "on-file:**/pom.xml",
+  "on-file:**/build.gradle",
+  "on-file:**/build.gradle.kts",
+  "on-event:run-exited",
+  "on-event:settings-changed",
+  "on-startup-finished",
+]
+
+[capabilities]
+required = [
+  "project.read",
+  "storage",
+  "events",
+  "process:java",
+]
+optional = [
+  "build.read",
+  "clipboard",
+  "editor.read",
+  "net:127.0.0.1",
+  "net:localhost",
+]
+
+[[contributes.views]]
+id = "smart-tomcat"
+title = "SmartTomcat"
+icon = "icons/tomcat.svg"
+location = "left"
+secondary = true
+web = "web/index.html"
+header = "none"
+
+[[contributes.views]]
+id = "smart-tomcat-services"
+title = "SmartTomcat"
+icon = "icons/tomcat_service.svg"
+location = "services"
+
+[[contributes.statusBar]]
+id = "smart-tomcat-status"
+text = "SmartTomcat"
+tooltip = "SmartTomcat Servers & Configurations"
+command = "open"
+align = "right"
+priority = 92
+
+[contributes.settings]
+title = "SmartTomcat"
+schema = "settings.schema.json"
+
+[[contributes.runConfigurations]]
+files = [
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts",
+  "settings.gradle",
+  "settings.gradle.kts",
+  "build.xml",
+  "src/main/webapp/WEB-INF/web.xml",
+  "WebContent/WEB-INF/web.xml",
+  "web/WEB-INF/web.xml",
+  "webapp/WEB-INF/web.xml",
+  ".project",
+  ".classpath",
+]
+
+[[contributes.providers]]
+kinds = ["gutter-actions"]
+languages = ["xml", "java", "kotlin"]
+
+# --- Commands ---
+
+[[contributes.commands]]
+id = "open"
+title = "SmartTomcat: Open Panel"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "open-servers"
+title = "SmartTomcat: Manage Tomcat Servers"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "add-server"
+title = "SmartTomcat: Add Tomcat Server..."
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "detect-servers"
+title = "SmartTomcat: Auto-Detect Tomcat Servers"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "new-config"
+title = "SmartTomcat: New Run Configuration"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "import-idea-configs"
+title = "SmartTomcat: Import IntelliJ IDEA Configurations"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "build-module"
+title = "SmartTomcat: Build Module"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "run-config"
+title = "SmartTomcat: Run Configuration"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "debug-config"
+title = "SmartTomcat: Debug Configuration"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "stop-config"
+title = "SmartTomcat: Stop Tomcat Server"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "restart-config"
+title = "SmartTomcat: Restart Tomcat Server"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "open-browser"
+title = "SmartTomcat: Open Application URL in Browser"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "clean-cache"
+title = "SmartTomcat: Clean Work & Temp Cache"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "refresh"
+title = "SmartTomcat: Refresh Project & Servers"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "toggle-console-highlight"
+title = "SmartTomcat: Toggle Console Log Highlighting"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "quick-run-here"
+title = "SmartTomcat: Run Webapp Here"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "quick-debug-here"
+title = "SmartTomcat: Debug Webapp Here"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "create-config-here"
+title = "SmartTomcat: Create Configuration from Here"
+category = "SmartTomcat"
+
+# --- Menus ---
+
+[[contributes.menus]]
+menu = "tools"
+command = "open"
+
+[[contributes.menus]]
+menu = "tools"
+command = "add-server"
+
+[[contributes.menus]]
+menu = "tools"
+command = "detect-servers"
+
+[[contributes.menus]]
+menu = "tools"
+command = "new-config"
+
+[[contributes.menus]]
+menu = "tools"
+command = "import-idea-configs"
+
+[[contributes.menus]]
+menu = "tools"
+command = "build-module"
+
+[[contributes.menus]]
+menu = "tools"
+command = "refresh"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "quick-run-here"
+submenu = "SmartTomcat"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "quick-debug-here"
+submenu = "SmartTomcat"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "create-config-here"
+submenu = "SmartTomcat"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "quick-run-here"
+submenu = "SmartTomcat"
+when = "editorLang == xml || editorLang == java || editorLang == kotlin"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "quick-debug-here"
+submenu = "SmartTomcat"
+when = "editorLang == xml || editorLang == java || editorLang == kotlin"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "create-config-here"
+submenu = "SmartTomcat"
+when = "editorLang == xml || editorLang == java || editorLang == kotlin"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-services"
+command = "run-config"
+when = "viewItemKind == config"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-services"
+command = "debug-config"
+when = "viewItemKind == config"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-services"
+command = "stop-config"
+when = "viewItemKind == config"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-services"
+command = "restart-config"
+when = "viewItemKind == config"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-services"
+command = "open-browser"
+when = "viewItemKind == config"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-services"
+command = "clean-cache"
+when = "viewItemKind == config"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-services"
+command = "refresh"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-services"
+command = "open"
+
+# --- Keymaps ---
+
+[[contributes.keymaps]]
+command = "open"
+key = "Alt+Shift+T"
+mac = "Meta+Shift+T"

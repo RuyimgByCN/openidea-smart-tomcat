@@ -24,10 +24,10 @@ export function LogsTab({ t, config, logs, busy, onReadLogs, onCopyText }: Props
   const lines = (logs?.content ?? "").split("\n");
 
   return (
-    <div>
+    <div className="tab-stack">
       <div className="action-bar">
         <select
-          style={{ width: "auto", minWidth: 120, maxWidth: "100%", flex: "1 1 140px" }}
+          className="log-file-select"
           value={activeFile}
           onChange={(e) => {
             setSelectedFile(e.target.value);
@@ -43,7 +43,7 @@ export function LogsTab({ t, config, logs, busy, onReadLogs, onCopyText }: Props
         </select>
 
         <select
-          style={{ width: "auto" }}
+          className="log-tail-select"
           value={tail}
           onChange={(e) => {
             const next = Number(e.target.value) || 300;

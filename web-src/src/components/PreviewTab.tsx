@@ -38,7 +38,7 @@ export function PreviewTab({
     xmlView === "server" ? (preview?.serverXml ?? "") : (preview?.contextXml ?? "");
 
   return (
-    <div>
+    <div className="tab-stack">
       <div className="action-bar">
         <button
           className="btn primary"

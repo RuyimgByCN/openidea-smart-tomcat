@@ -3,6 +3,7 @@ import { applyHostTheme, bridge } from "./bridge";
 import { ConfigEditor } from "./components/ConfigEditor";
 import { LogsTab } from "./components/LogsTab";
 import { PreviewTab } from "./components/PreviewTab";
+import { ProjectSwitcher } from "./components/ProjectSwitcher";
 import { ServersTab } from "./components/ServersTab";
 import { detectUiLocale, getMessages } from "./i18n";
 import {
@@ -306,102 +307,138 @@ export function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-title">
-          <span>{t.appTitle}</span>
-          {snapshot.projectName ? (
-            <span className="topbar-sub">
+          <span className="topbar-emblem" aria-hidden="true">
+            🐱
+          </span>
+          <span className="topbar-name">{t.appTitle}</span>
+          {snapshot.sessions.length > 0 ? (
+            <span className="badge running">
+              {snapshot.sessions.length} {t.switcher.runningCount}
+            </span>
+          ) : snapshot.projectName ? (
+            <span className="topbar-sub" title={`${snapshot.projectName} · ${snapshot.buildTool}`}>
               {snapshot.projectName} · {snapshot.buildTool}
             </span>
           ) : null}
         </div>
-        <button className="btn sm" onClick={() => void handleRefreshAll()} disabled={busy}>
-          ↻ {t.refresh}
+        <button
+          type="button"
+          className="btn icon-btn"
+          onClick={() => void handleRefreshAll()}
+          disabled={busy}
+          title={t.refresh}
+          aria-label={t.refresh}
+        >
+          ↻
         </button>
       </header>
 
-      <nav className="tabs">
-        {(["config", "servers", "preview", "logs"] as TabKey[]).map((key) => (
-          <button
-            key={key}
-            className={`tab-btn ${tab === key ? "active" : ""}`}
-            onClick={() => setTab(key)}
-          >
-            {t.tabs[key]}
-          </button>
-        ))}
-      </nav>
+      <div className="workspace-body">
+        <ProjectSwitcher
+          t={t}
+          configs={snapshot.configs}
+          selectedId={selectedConfigId}
+          sessions={snapshot.sessions}
+          busy={busy}
+          onSelectConfig={setSelectedConfigId}
+          onCreateConfig={handleCreateConfig}
+          onImportIdeaConfigs={handleImportIdeaConfigs}
+          onRunConfig={handleRunConfig}
+          onStopConfig={handleStopConfig}
+        />
 
-      <main className="content">
-        {banner ? (
-          <div className={`banner ${banner.kind}`}>
-            <span>{banner.text}</span>
-            <button className="link-btn" onClick={() => setBanner(null)}>
-              ✕
-            </button>
-          </div>
-        ) : null}
+        <div className="main-pane">
+          <nav className="tabs" role="tablist">
+            {(["config", "servers", "preview", "logs"] as TabKey[]).map((key) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={tab === key}
+                className={`tab-btn ${tab === key ? "active" : ""}`}
+                onClick={() => setTab(key)}
+              >
+                <span className="tab-btn-label">{t.tabs[key]}</span>
+                {key === "servers" && snapshot.servers.length > 0 ? (
+                  <span className="tab-count">{snapshot.servers.length}</span>
+                ) : null}
+              </button>
+            ))}
+          </nav>
 
-        {tab === "config" ? (
-          <ConfigEditor
-            t={t}
-            configs={snapshot.configs}
-            selectedId={selectedConfigId}
-            onSelectConfig={setSelectedConfigId}
-            servers={snapshot.servers}
-            sessions={snapshot.sessions}
-            detectedWebapps={snapshot.detectedWebapps}
-            modulePaths={snapshot.modulePaths}
-            busy={busy}
-            onCreateConfig={handleCreateConfig}
-            onImportIdeaConfigs={handleImportIdeaConfigs}
-            onSaveConfig={handleSaveConfig}
-            onDuplicateConfig={handleDuplicateConfig}
-            onDeleteConfig={handleDeleteConfig}
-            onRunConfig={handleRunConfig}
-            onStopConfig={handleStopConfig}
-            onRestartConfig={handleRestartConfig}
-            onBuildModule={handleBuildModule}
-            onOpenBrowser={handleOpenBrowser}
-            onBrowseDir={handleBrowseDir}
-            onGoToServers={() => setTab("servers")}
-          />
-        ) : null}
+          <main className="content">
+            {banner ? (
+              <div className={`banner ${banner.kind}`}>
+                <span>{banner.text}</span>
+                <button type="button" className="link-btn" onClick={() => setBanner(null)}>
+                  ✕
+                </button>
+              </div>
+            ) : null}
 
-        {tab === "servers" ? (
-          <ServersTab
-            t={t}
-            servers={snapshot.servers}
-            busy={busy}
-            onDetectServers={handleDetectServers}
-            onAddServer={handleAddServer}
-            onSetDefault={handleSetDefaultServer}
-            onDeleteServer={handleDeleteServer}
-          />
-        ) : null}
+            {tab === "config" ? (
+              <ConfigEditor
+                t={t}
+                configs={snapshot.configs}
+                selectedId={selectedConfigId}
+                servers={snapshot.servers}
+                sessions={snapshot.sessions}
+                detectedWebapps={snapshot.detectedWebapps}
+                modulePaths={snapshot.modulePaths}
+                busy={busy}
+                onCreateConfig={handleCreateConfig}
+                onImportIdeaConfigs={handleImportIdeaConfigs}
+                onSaveConfig={handleSaveConfig}
+                onDuplicateConfig={handleDuplicateConfig}
+                onDeleteConfig={handleDeleteConfig}
+                onRunConfig={handleRunConfig}
+                onStopConfig={handleStopConfig}
+                onRestartConfig={handleRestartConfig}
+                onBuildModule={handleBuildModule}
+                onOpenBrowser={handleOpenBrowser}
+                onBrowseDir={handleBrowseDir}
+                onGoToServers={() => setTab("servers")}
+              />
+            ) : null}
 
-        {tab === "preview" ? (
-          <PreviewTab
-            t={t}
-            config={activeConfig}
-            preview={activePreview}
-            busy={busy}
-            onRefreshPreview={handleRefreshPreview}
-            onCleanCache={handleCleanCache}
-            onOpenConfigFile={handleOpenConfigFile}
-            onCopyText={handleCopyText}
-          />
-        ) : null}
+            {tab === "servers" ? (
+              <ServersTab
+                t={t}
+                servers={snapshot.servers}
+                busy={busy}
+                onDetectServers={handleDetectServers}
+                onAddServer={handleAddServer}
+                onSetDefault={handleSetDefaultServer}
+                onDeleteServer={handleDeleteServer}
+              />
+            ) : null}
 
-        {tab === "logs" ? (
-          <LogsTab
-            t={t}
-            config={activeConfig}
-            logs={activeLogs}
-            busy={busy}
-            onReadLogs={handleReadLogs}
-            onCopyText={handleCopyText}
-          />
-        ) : null}
-      </main>
+            {tab === "preview" ? (
+              <PreviewTab
+                t={t}
+                config={activeConfig}
+                preview={activePreview}
+                busy={busy}
+                onRefreshPreview={handleRefreshPreview}
+                onCleanCache={handleCleanCache}
+                onOpenConfigFile={handleOpenConfigFile}
+                onCopyText={handleCopyText}
+              />
+            ) : null}
+
+            {tab === "logs" ? (
+              <LogsTab
+                t={t}
+                config={activeConfig}
+                logs={activeLogs}
+                busy={busy}
+                onReadLogs={handleReadLogs}
+                onCopyText={handleCopyText}
+              />
+            ) : null}
+          </main>
+        </div>
+      </div>
     </div>
   );
 }

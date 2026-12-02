@@ -81,7 +81,9 @@ export function ServersTab({
                     <span className="badge debug">{t.serversTab.tomeeBadge}</span>
                   ) : null}
                 </div>
-                <div className="server-path">{srv.tomcatHome}</div>
+                <div className="server-path" title={srv.tomcatHome}>
+                  {srv.tomcatHome}
+                </div>
                 <div className="topbar-sub">
                   {t.serversTab.portsLabel}: HTTP {srv.defaultHttpPort} / Admin {srv.defaultAdminPort}
                 </div>

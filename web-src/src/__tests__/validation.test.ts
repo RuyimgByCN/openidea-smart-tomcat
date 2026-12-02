@@ -12,12 +12,19 @@ describe("SmartTomcat UI validation and URL helpers", () => {
 
   it("validates required fields, ports, and cache size bounds", () => {
     const valid = DEMO_SNAPSHOT.configs[0]!;
-    expect(validateConfigForm(valid)).toBeNull();
-    expect(validateConfigForm({ ...valid, httpPort: 0 })).not.toBeNull();
-    expect(validateConfigForm({ ...valid, adminPort: 70000 })).not.toBeNull();
-    expect(validateConfigForm({ ...valid, ajpEnabled: true, ajpPort: 0 })).not.toBeNull();
-    expect(validateConfigForm({ ...valid, cacheMaxSize: 512 })).not.toBeNull();
-    expect(validateConfigForm({ ...valid, name: "  " })).not.toBeNull();
+    const servers = DEMO_SNAPSHOT.servers;
+    expect(validateConfigForm(valid, servers)).toBeNull();
+    expect(validateConfigForm({ ...valid, httpPort: 0 }, servers)).not.toBeNull();
+    expect(validateConfigForm({ ...valid, adminPort: 70000 }, servers)).not.toBeNull();
+    expect(validateConfigForm({ ...valid, ajpEnabled: true, ajpPort: 0 }, servers)).not.toBeNull();
+    expect(validateConfigForm({ ...valid, cacheMaxSize: 512 }, servers)).not.toBeNull();
+    expect(validateConfigForm({ ...valid, name: "  " }, servers)).not.toBeNull();
+    expect(
+      validateConfigForm({ ...valid, catalinaBase: servers[0]!.tomcatHome }, servers),
+    ).not.toBeNull();
+    expect(
+      validateConfigForm({ ...valid, catalinaBase: `${servers[0]!.tomcatHome}/sub` }, servers),
+    ).not.toBeNull();
   });
 
   it("formats HTTP and HTTPS application URLs", () => {

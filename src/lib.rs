@@ -11,7 +11,7 @@ use crate::gutter::compute_gutter_actions;
 use crate::launcher::{
     build_java_boot_args, build_module, clean_cache, detect_servers, effective_catalina_base,
     ensure_launcher_jar, materialize_config, preview_config, probe_server, read_logs,
-    resolve_classpath, stop_server, write_launch_spec,
+    resolve_classpath, stop_server, validate_catalina_base_not_home, write_launch_spec,
 };
 use crate::model::{
     BeforeLaunchBuild, DependencyCoord, LaunchSpec, PreviewResult, ProjectScan, RunningSession,
@@ -449,6 +449,8 @@ impl SmartTomcatPlugin {
             cfg.project_root.clone()
         };
         let catalina_base = effective_catalina_base(&plugin_dir, cfg, &eff_root);
+        validate_catalina_base_not_home(&catalina_base, &server.tomcat_home)
+            .map_err(Error::Invalid)?;
         let scan = self.scans.get(&eff_root).cloned().unwrap_or_default();
         let mod_key = self.resolve_module_key(&scan, &cfg.module_path);
         let deps = project
@@ -1069,18 +1071,36 @@ impl SmartTomcatPlugin {
                             if incoming.project_root.is_empty() {
                                 incoming.project_root = self.current_project_root();
                             }
-                            if let Some(pos) = self.configs.iter().position(|c| c.id == incoming.id) {
-                                self.configs[pos] = incoming.clone();
-                            } else {
-                                if incoming.id.trim().is_empty() {
-                                    incoming.id = self.next_id("cfg");
+                            let eff_base = effective_catalina_base(
+                                &host::fs::plugin_dir().unwrap_or_default(),
+                                &incoming,
+                                &incoming.project_root,
+                            );
+                            let mut base_err: Option<String> = None;
+                            if !incoming.catalina_base.trim().is_empty() {
+                                for srv in &self.servers {
+                                    if let Err(err) = validate_catalina_base_not_home(&eff_base, &srv.tomcat_home) {
+                                        base_err = Some(err);
+                                        break;
+                                    }
                                 }
-                                self.configs.push(incoming.clone());
                             }
-                            self.persist_configs();
-                            let root = incoming.project_root.clone();
-                            self.sync_ui_surfaces(Some(&root));
-                            Ok(json!({ "config": incoming, "snapshot": self.build_snapshot_json(&root) }))
+                            if let Some(err) = base_err {
+                                Err(err)
+                            } else {
+                                if let Some(pos) = self.configs.iter().position(|c| c.id == incoming.id) {
+                                    self.configs[pos] = incoming.clone();
+                                } else {
+                                    if incoming.id.trim().is_empty() {
+                                        incoming.id = self.next_id("cfg");
+                                    }
+                                    self.configs.push(incoming.clone());
+                                }
+                                self.persist_configs();
+                                let root = incoming.project_root.clone();
+                                self.sync_ui_surfaces(Some(&root));
+                                Ok(json!({ "config": incoming, "snapshot": self.build_snapshot_json(&root) }))
+                            }
                         }
                     }
                     Err(e) => Err(format!("Invalid config payload: {e}")),
@@ -1345,6 +1365,9 @@ impl SmartTomcatPlugin {
                     let plugin_dir = host::fs::plugin_dir().map_err(|e| e.to_string());
                     match plugin_dir.and_then(|dir| {
                         let base = effective_catalina_base(&dir, &cfg, &cfg.project_root);
+                        for srv in &self.servers {
+                            validate_catalina_base_not_home(&base, &srv.tomcat_home)?;
+                        }
                         clean_cache(&base, proj.as_ref()).map_err(|e| e.to_string())
                     }) {
                         Ok(()) => {
@@ -1367,7 +1390,16 @@ impl SmartTomcatPlugin {
                 if let Some(cfg) = self.configs.iter().find(|c| c.id == cfg_id).cloned() {
                     match host::fs::plugin_dir()
                         .map(|dir| effective_catalina_base(&dir, &cfg, &cfg.project_root))
-                        .and_then(|base| read_logs(&base, file, tail, clear, proj.as_ref()))
+                        .and_then(|base| {
+                            if clear {
+                                for srv in &self.servers {
+                                    if let Err(err) = validate_catalina_base_not_home(&base, &srv.tomcat_home) {
+                                        return Err(Error::Invalid(err));
+                                    }
+                                }
+                            }
+                            read_logs(&base, file, tail, clear, proj.as_ref())
+                        })
                     {
                         Ok(logs) => {
                             self.logs_cache.insert(cfg_id.to_owned(), logs.content.clone());
@@ -1555,6 +1587,10 @@ impl Plugin for SmartTomcatPlugin {
                     .ok_or_else(|| Error::NotFound("Configuration not found".into()))?;
                 let plugin_dir = host::fs::plugin_dir()?;
                 let base = effective_catalina_base(&plugin_dir, &cfg, &cfg.project_root);
+                for srv in &self.servers {
+                    validate_catalina_base_not_home(&base, &srv.tomcat_home)
+                        .map_err(Error::Invalid)?;
+                }
                 clean_cache(&base, proj.as_ref())?;
                 self.logs_cache.remove(&cfg_id);
                 host::notify(
@@ -1670,6 +1706,9 @@ impl LaunchConfigurations for SmartTomcatPlugin {
                 cfg.project_root.clone()
             };
             let catalina_base = effective_catalina_base(&plugin_dir, &cfg, &eff_root);
+            if validate_catalina_base_not_home(&catalina_base, &server.tomcat_home).is_err() {
+                continue;
+            }
             let spec = self.build_launch_spec(
                 &cfg,
                 Some(server),
@@ -2101,5 +2140,76 @@ mod tests {
             )
             .unwrap();
         assert_eq!(plugin.configs.len(), 1);
+    }
+
+    #[test]
+    fn mock_host_rejects_catalina_base_matching_tomcat_home() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+        ]);
+        mock.set_project_root(Some("/tmp/shop"));
+        mock.add_file("/tmp/shop/src/main/webapp/WEB-INF/web.xml", "<web-app/>");
+
+        let mut plugin = SmartTomcatPlugin::default();
+        let ctx = mock.context("ruyimg.smart-tomcat");
+        plugin.activate(&ctx).unwrap();
+
+        plugin.servers.push(TomcatServer {
+            id: "srv-10".into(),
+            name: "Tomcat 10".into(),
+            tomcat_home: "/tmp/review-home".into(),
+            version: "10.1.57".into(),
+            major_version: 10,
+            is_tomee: false,
+            default_http_port: 8080,
+            default_admin_port: 8005,
+            is_default: true,
+        });
+
+        let mut unsafe_cfg = plugin.create_default_config_for_root("/tmp/shop", None);
+        unsafe_cfg.server_id = "srv-10".into();
+        unsafe_cfg.catalina_base = "/tmp/review-home/".into();
+        if let Some(pos) = plugin.configs.iter().position(|c| c.id == unsafe_cfg.id) {
+            plugin.configs[pos] = unsafe_cfg.clone();
+        }
+
+        // Public run-config command must reject before emitting specs or starting processes.
+        let run_res = plugin.run_command("run-config", &mock.invocation(), Some(&unsafe_cfg.id));
+        assert!(matches!(run_res, Err(Error::Invalid(_))));
+        assert!(mock.configuration_runs().is_empty());
+
+        // Public preview/openConfigFile/saveConfig/clean-cache must reject overlapping base paths.
+        assert!(matches!(
+            plugin.run_command("clean-cache", &mock.invocation(), Some(&unsafe_cfg.id)),
+            Err(Error::Invalid(_))
+        ));
+
+        let launch_configs = plugin.launch_configurations("/tmp/shop");
+        assert!(launch_configs
+            .iter()
+            .all(|c| c.config.id == RUNNER_CONFIG_ID));
+
+        let mut nested_cfg = unsafe_cfg.clone();
+        nested_cfg.catalina_base = "/tmp/review-home/./sub".into();
+        plugin
+            .handle(
+                "smart-tomcat",
+                ViewEvent::Message(
+                    json!({
+                        "op": "rpc",
+                        "id": 99,
+                        "method": "saveConfig",
+                        "params": { "config": nested_cfg }
+                    })
+                    .to_string(),
+                ),
+                &mock.invocation(),
+            )
+            .unwrap();
+        // Original stored config must not be overwritten with nested path.
+        assert_eq!(plugin.configs[0].catalina_base, "/tmp/review-home/");
     }
 }

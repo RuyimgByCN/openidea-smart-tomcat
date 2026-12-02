@@ -49,6 +49,86 @@ fn is_absolute_path(path: &str) -> bool {
     path.starts_with('/') || is_windows_path(path)
 }
 
+fn normalize_lexical_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let windows = is_windows_path(trimmed);
+    let unified = trimmed.replace('\\', "/");
+    let (prefix, rest) = if windows && unified.len() >= 2 && unified.as_bytes()[1] == b':' {
+        (unified[..2].to_ascii_lowercase(), &unified[2..])
+    } else if unified.starts_with('/') {
+        ("/".to_owned(), &unified[1..])
+    } else {
+        (String::new(), unified.as_str())
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = parts.last()
+                    && *last != ".."
+                {
+                    parts.pop();
+                } else if prefix.is_empty() {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let body = if windows {
+        parts.join("/").to_ascii_lowercase()
+    } else {
+        parts.join("/")
+    };
+    if prefix == "/" {
+        format!("/{body}")
+    } else if !prefix.is_empty() {
+        if rest.starts_with('/') || !body.is_empty() {
+            format!("{prefix}/{body}")
+        } else {
+            prefix
+        }
+    } else {
+        body
+    }
+}
+
+fn is_same_or_nested_path(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    if a == "/" {
+        return b.starts_with('/');
+    }
+    if b == "/" {
+        return a.starts_with('/');
+    }
+    let a_prefix = format!("{a}/");
+    let b_prefix = format!("{b}/");
+    a.starts_with(&b_prefix) || b.starts_with(&a_prefix)
+}
+
+pub fn validate_catalina_base_not_home(catalina_base: &str, tomcat_home: &str) -> Result<(), String> {
+    let base_norm = normalize_lexical_path(catalina_base);
+    let home_norm = normalize_lexical_path(tomcat_home);
+    if base_norm.is_empty() || home_norm.is_empty() {
+        return Ok(());
+    }
+    if is_same_or_nested_path(&base_norm, &home_norm) {
+        return Err(format!(
+            "CATALINA_BASE ({catalina_base}) must be separate from CATALINA_HOME ({tomcat_home})."
+        ));
+    }
+    Ok(())
+}
+
 pub fn ensure_launcher_jar() -> Result<(String, String), Error> {
     let dir = host::fs::plugin_dir()?;
     let jar_path = join_host_path(&dir, LAUNCHER_JAR_NAME);
@@ -407,5 +487,17 @@ mod tests {
         assert!(args.contains(&"-Dcatalina.base=/data/catalina-base/abc-demo".to_owned()));
         assert!(args.contains(&"io.openidea.smarttomcat.SmartTomcatLauncher".to_owned()));
         assert!(args.iter().any(|a| a.contains(':') && a.contains("bootstrap.jar")));
+    }
+
+    #[test]
+    fn rejects_catalina_base_overlapping_tomcat_home() {
+        assert!(validate_catalina_base_not_home("/opt/tomcat10", "/opt/tomcat10").is_err());
+        assert!(validate_catalina_base_not_home("/opt/tomcat10/", "/opt/tomcat10").is_err());
+        assert!(validate_catalina_base_not_home("/opt/tomcat10/./conf/..", "/opt/tomcat10").is_err());
+        assert!(validate_catalina_base_not_home("/opt/tomcat10/work", "/opt/tomcat10").is_err());
+        assert!(validate_catalina_base_not_home("/opt", "/opt/tomcat10").is_err());
+        assert!(validate_catalina_base_not_home("C:\\apache\\Tomcat\\", "c:/apache/tomcat").is_err());
+        assert!(validate_catalina_base_not_home("/opt/tomcat10-base", "/opt/tomcat10").is_ok());
+        assert!(validate_catalina_base_not_home("", "/opt/tomcat10").is_ok());
     }
 }

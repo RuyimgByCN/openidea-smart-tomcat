@@ -1,7 +1,7 @@
 {
   "SmartTomcat": "SmartTomcat",
   "IntelliJ IDEA-style SmartTomcat plugin for OpenIDEA: zero-WAR-packaging local Tomcat runner with virtual classpath & resources mounting (Tomcat 7–11 & TomEE), isolated CATALINA_BASE, auto server detection & IDEA import, live Java Debug & HotSwap, Services tool window, console log highlighting, and WebView configuration panel.": "面向 OpenIDEA 的 IntelliJ IDEA 风格 SmartTomcat 插件：无需打包 WAR 的本地 Tomcat 运行器，支持 Tomcat 7–11 与 TomEE 虚拟类路径/资源挂载、隔离 CATALINA_BASE、自动探测服务器与导入 IDEA 配置、Java 断点调试与热替换 (HotSwap)、Services 服务面板、控制台日志高亮以及 WebView 配置界面。",
-  "0.1.1 — Left-Bottom tool window default dock, corner-action inset handling, and redesigned multi-project WebView UI: vertical collapsible/sidebar project switcher with search and inline quick Run/Stop, single-row 4-column tabs, collapsible form sections, detected-webapp selector, and zero horizontal overflow on narrow docks.": "0.1.1 — 默认停靠左下角 Tool Window、适配宿主悬浮角落图标安全区并重构多项目 WebView 界面：新增支持搜索与一键启停的纵向多项目切换抽屉/侧栏、单行四等分标签页、可折叠表单分组、已探测 Web 模块下拉选择器，消除窄面板横向溢出。",
+  "0.1.2 — Security & safety fix: validate canonical/real CATALINA_BASE paths before any certificate generation, copy, deletion, or write in Java launcher, Rust backend, and WebView UI to reject CATALINA_HOME, symlinked/nested aliases, or any directory containing bin/bootstrap.jar, plus reject source/destination aliases in copy helpers.": "0.1.2 — 安全性修复：在 Java 启动器、Rust 后端与 WebView 界面所有生成证书、复制、删除及写入操作前校验规范/真实路径，禁止 CATALINA_BASE 指向或嵌套于 CATALINA_HOME、软链接别名及任何包含 bin/bootstrap.jar 的安装目录，并禁止文件/目录复制出现源目标互指别名。",
   "SmartTomcat Servers & Configurations": "SmartTomcat 服务器与运行配置",
   "SmartTomcat: Open Panel": "SmartTomcat：打开配置面板",
   "SmartTomcat: Manage Tomcat Servers": "SmartTomcat：管理 Tomcat 服务器",

@@ -80,7 +80,7 @@ export function ConfigEditor({
 
   const handleSave = async (): Promise<boolean> => {
     if (!draft) return false;
-    const err = validateConfigForm(draft);
+    const err = validateConfigForm(draft, servers);
     if (err) {
       setValidationError(err);
       return false;

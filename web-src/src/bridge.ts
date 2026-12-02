@@ -1,4 +1,4 @@
-import { DEMO_SNAPSHOT, type InitPayload, type SmartTomcatConfig } from "./types";
+import { DEMO_SNAPSHOT, type InitPayload, type SmartTomcatConfig, type TomcatServer } from "./types";
 
 export interface OpenIdeaTheme {
   dark: boolean;
@@ -175,9 +175,68 @@ export function normalizeContextPath(raw: string): string {
   return trimmed;
 }
 
-export function validateConfigForm(cfg: SmartTomcatConfig): string | null {
+function normalizeLexicalPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const isWin = /^[a-zA-Z]:/.test(trimmed) || trimmed.includes("\\");
+  const unified = trimmed.replace(/\\/g, "/");
+  let prefix = "";
+  let rest = unified;
+  if (isWin && /^[a-zA-Z]:/.test(unified)) {
+    prefix = unified.slice(0, 2).toLowerCase();
+    rest = unified.slice(2);
+  } else if (unified.startsWith("/")) {
+    prefix = "/";
+    rest = unified.slice(1);
+  }
+  const parts: string[] = [];
+  for (const seg of rest.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") {
+        parts.pop();
+      } else if (!prefix) {
+        parts.push("..");
+      }
+    } else {
+      parts.push(seg);
+    }
+  }
+  const body = isWin ? parts.join("/").toLowerCase() : parts.join("/");
+  if (prefix === "/") return `/${body}`;
+  if (prefix) return rest.startsWith("/") || body ? `${prefix}/${body}` : prefix;
+  return body;
+}
+
+export function isSameOrNestedPath(aRaw: string, bRaw: string): boolean {
+  const a = normalizeLexicalPath(aRaw);
+  const b = normalizeLexicalPath(bRaw);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a === "/") return b.startsWith("/");
+  if (b === "/") return a.startsWith("/");
+  return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+export function validateConfigForm(
+  cfg: SmartTomcatConfig,
+  servers: TomcatServer[] = [],
+): string | null {
   if (!cfg.name.trim()) return "Configuration name is required";
   if (!cfg.deploymentDir.trim()) return "Deployment directory is required";
+  if (cfg.catalinaBase.trim()) {
+    const customBase = /^[a-zA-Z]:/.test(cfg.catalinaBase.trim()) ||
+      cfg.catalinaBase.trim().startsWith("/") ||
+      cfg.catalinaBase.trim().startsWith("\\") ||
+      !cfg.projectRoot.trim()
+      ? cfg.catalinaBase.trim()
+      : `${cfg.projectRoot.replace(/[\\/]+$/, "")}/${cfg.catalinaBase.trim()}`;
+    for (const srv of servers) {
+      if (isSameOrNestedPath(customBase, srv.tomcatHome)) {
+        return "CATALINA_BASE cannot match or overlap with a Tomcat installation directory";
+      }
+    }
+  }
   if (!Number.isInteger(cfg.httpPort) || cfg.httpPort < 1 || cfg.httpPort > 65535) {
     return "HTTP port must be between 1 and 65535";
   }

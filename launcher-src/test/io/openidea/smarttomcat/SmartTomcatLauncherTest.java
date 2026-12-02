@@ -27,6 +27,7 @@ public final class SmartTomcatLauncherTest {
         testXmlPatchingAjpSslAndContextOptions();
         testClasspathResolver();
         testMaterializeAndCleanSafetyGuard();
+        testRejectsCatalinaBaseAliasingHomeAndCopyAliases();
         testTcpShutdownAndPortRelease();
         System.out.println("All SmartTomcatLauncherTest assertions passed.");
     }
@@ -303,6 +304,180 @@ public final class SmartTomcatLauncherTest {
         server.close();
         assertEq("SHUTDOWN", received[0]);
         assertTrue(SmartTomcatLauncher.waitForPortRelease("127.0.0.1", port, 2000));
+    }
+
+    private static void testRejectsCatalinaBaseAliasingHomeAndCopyAliases() throws Exception {
+        File tmp = Files.createTempDirectory("smart-tomcat-alias-test").toFile();
+        try {
+            File home = new File(tmp, "tomcat-home");
+            File otherHome = new File(tmp, "other-tomcat");
+            File webapp = new File(tmp, "webapp");
+            File separateBase = new File(tmp, "isolated-base");
+            new File(home, "bin").mkdirs();
+            new File(home, "conf/Catalina/localhost").mkdirs();
+            new File(home, "work").mkdirs();
+            new File(home, "logs").mkdirs();
+            new File(otherHome, "bin").mkdirs();
+            new File(otherHome, "conf").mkdirs();
+            webapp.mkdirs();
+
+            byte[] bootstrapBytes = "stub-bootstrap-jar".getBytes(StandardCharsets.UTF_8);
+            byte[] serverXmlBytes = "<Server port=\"8005\" shutdown=\"SHUTDOWN\"><Service name=\"Catalina\"><Connector port=\"8080\" protocol=\"HTTP/1.1\"/></Service></Server>"
+                    .getBytes(StandardCharsets.UTF_8);
+            byte[] webXmlBytes = "<?xml version=\"1.0\"?><web-app><!-- keep 57b --></web-app>"
+                    .getBytes(StandardCharsets.UTF_8);
+            byte[] loggingBytes = "handlers = java.util.logging.ConsoleHandler\n# original logging\n"
+                    .getBytes(StandardCharsets.UTF_8);
+            byte[] keepCtxBytes = "<Context docBase=\"/keep\" />".getBytes(StandardCharsets.UTF_8);
+            byte[] keepWorkBytes = "keep-work".getBytes(StandardCharsets.UTF_8);
+            byte[] keepLogBytes = "keep-log".getBytes(StandardCharsets.UTF_8);
+
+            File fBootstrap = new File(home, "bin/bootstrap.jar");
+            File fServerXml = new File(home, "conf/server.xml");
+            File fWebXml = new File(home, "conf/web.xml");
+            File fLogging = new File(home, "conf/logging.properties");
+            File fKeepCtx = new File(home, "conf/Catalina/localhost/keep.xml");
+            File fKeepWork = new File(home, "work/keep.txt");
+            File fKeepLog = new File(home, "logs/keep.log");
+
+            Files.write(fBootstrap.toPath(), bootstrapBytes);
+            Files.write(fServerXml.toPath(), serverXmlBytes);
+            Files.write(fWebXml.toPath(), webXmlBytes);
+            Files.write(fLogging.toPath(), loggingBytes);
+            Files.write(fKeepCtx.toPath(), keepCtxBytes);
+            Files.write(fKeepWork.toPath(), keepWorkBytes);
+            Files.write(fKeepLog.toPath(), keepLogBytes);
+            Files.write(new File(otherHome, "bin/bootstrap.jar").toPath(), bootstrapBytes);
+
+            // 1) Direct materialize CLI entry point with catalinaBase == tomcatHome (with sslEnabled=true) must fail and preserve all bytes.
+            File specEqual = new File(tmp, "spec-equal.json");
+            Map<String, Object> equalMap = new LinkedHashMap<String, Object>();
+            equalMap.put("tomcatHome", home.getAbsolutePath());
+            equalMap.put("catalinaBase", home.getAbsolutePath());
+            equalMap.put("projectRoot", tmp.getAbsolutePath());
+            equalMap.put("deploymentDir", webapp.getAbsolutePath());
+            equalMap.put("contextPath", "/shop");
+            equalMap.put("httpPort", Integer.valueOf(8080));
+            equalMap.put("adminPort", Integer.valueOf(8005));
+            equalMap.put("sslEnabled", Boolean.TRUE);
+            equalMap.put("sslPort", Integer.valueOf(8443));
+            equalMap.put("majorVersion", Integer.valueOf(10));
+            FileUtil.writeText(specEqual, JsonUtil.stringify(equalMap));
+
+            boolean rejectedEqual = false;
+            try {
+                SmartTomcatLauncher.execute(new String[]{"--action", "materialize", "--spec", specEqual.getAbsolutePath()});
+            } catch (IllegalArgumentException expected) {
+                rejectedEqual = true;
+            }
+            assertTrue(rejectedEqual);
+            assertTrue(!new File(home, "conf/smarttomcat-dev.p12").exists());
+            assertTrue(Arrays.equals(webXmlBytes, Files.readAllBytes(fWebXml.toPath())));
+            assertTrue(Arrays.equals(loggingBytes, Files.readAllBytes(fLogging.toPath())));
+            assertTrue(Arrays.equals(serverXmlBytes, Files.readAllBytes(fServerXml.toPath())));
+            assertTrue(Arrays.equals(keepCtxBytes, Files.readAllBytes(fKeepCtx.toPath())));
+
+            // 2) Symlinked catalinaBase -> tomcatHome must fail materialize and clean without modifying a single byte.
+            File linkBase = new File(tmp, "link-to-home");
+            Files.createSymbolicLink(linkBase.toPath(), home.toPath());
+            assertTrue(Files.isSymbolicLink(linkBase.toPath()));
+
+            File specSymlink = new File(tmp, "spec-symlink.json");
+            equalMap.put("catalinaBase", linkBase.getAbsolutePath());
+            FileUtil.writeText(specSymlink, JsonUtil.stringify(equalMap));
+
+            boolean rejectedSymlink = false;
+            try {
+                SmartTomcatLauncher.execute(new String[]{"--action", "materialize", "--spec", specSymlink.getAbsolutePath()});
+            } catch (IllegalArgumentException expected) {
+                rejectedSymlink = true;
+            }
+            assertTrue(rejectedSymlink);
+            assertTrue(!new File(home, "conf/smarttomcat-dev.p12").exists());
+            assertTrue(Arrays.equals(webXmlBytes, Files.readAllBytes(fWebXml.toPath())));
+            assertTrue(Arrays.equals(loggingBytes, Files.readAllBytes(fLogging.toPath())));
+            assertTrue(Arrays.equals(serverXmlBytes, Files.readAllBytes(fServerXml.toPath())));
+            assertTrue(Arrays.equals(keepCtxBytes, Files.readAllBytes(fKeepCtx.toPath())));
+
+            boolean rejectedSymlinkClean = false;
+            try {
+                SmartTomcatLauncher.execute(new String[]{"--action", "clean", "--catalina-base", linkBase.getAbsolutePath()});
+            } catch (IllegalArgumentException expected) {
+                rejectedSymlinkClean = true;
+            }
+            assertTrue(rejectedSymlinkClean);
+            assertTrue(Arrays.equals(keepWorkBytes, Files.readAllBytes(fKeepWork.toPath())));
+            assertTrue(Arrays.equals(keepLogBytes, Files.readAllBytes(fKeepLog.toPath())));
+
+            // 3) Nested child inside tomcatHome & symlinked child & different Tomcat home with bin/bootstrap.jar must all fail.
+            File specNested = new File(tmp, "spec-nested.json");
+            equalMap.put("catalinaBase", new File(linkBase, "nested-base").getAbsolutePath());
+            FileUtil.writeText(specNested, JsonUtil.stringify(equalMap));
+            boolean rejectedNested = false;
+            try {
+                SmartTomcatLauncher.execute(new String[]{"--action", "materialize", "--spec", specNested.getAbsolutePath()});
+            } catch (IllegalArgumentException expected) {
+                rejectedNested = true;
+            }
+            assertTrue(rejectedNested);
+            assertTrue(!new File(home, "nested-base").exists());
+
+            File specOtherHome = new File(tmp, "spec-other-home.json");
+            equalMap.put("catalinaBase", otherHome.getAbsolutePath());
+            FileUtil.writeText(specOtherHome, JsonUtil.stringify(equalMap));
+            boolean rejectedOtherHome = false;
+            try {
+                SmartTomcatLauncher.execute(new String[]{"--action", "materialize", "--spec", specOtherHome.getAbsolutePath()});
+            } catch (IllegalArgumentException expected) {
+                rejectedOtherHome = true;
+            }
+            assertTrue(rejectedOtherHome);
+            assertTrue(!new File(otherHome, "conf/server.xml").exists());
+
+            // 4) Direct FileUtil copyFile / copyDirectory alias rejection leaves source files untouched.
+            boolean rejectedCopyFile = false;
+            try {
+                FileUtil.copyFile(fWebXml, fWebXml);
+            } catch (IOException expected) {
+                rejectedCopyFile = true;
+            }
+            assertTrue(rejectedCopyFile);
+            assertTrue(Arrays.equals(webXmlBytes, Files.readAllBytes(fWebXml.toPath())));
+
+            boolean rejectedCopyFileAlias = false;
+            try {
+                FileUtil.copyFile(fWebXml, new File(linkBase, "conf/web.xml"));
+            } catch (IOException expected) {
+                rejectedCopyFileAlias = true;
+            }
+            assertTrue(rejectedCopyFileAlias);
+            assertTrue(Arrays.equals(webXmlBytes, Files.readAllBytes(fWebXml.toPath())));
+
+            boolean rejectedCopyDir = false;
+            try {
+                FileUtil.copyDirectory(new File(home, "conf"), new File(linkBase, "conf"));
+            } catch (IOException expected) {
+                rejectedCopyDir = true;
+            }
+            assertTrue(rejectedCopyDir);
+            assertTrue(Arrays.equals(webXmlBytes, Files.readAllBytes(fWebXml.toPath())));
+            assertTrue(Arrays.equals(loggingBytes, Files.readAllBytes(fLogging.toPath())));
+
+            // 5) Control: isolated separate catalinaBase succeeds while keeping all tomcatHome files byte-identical.
+            File specControl = new File(tmp, "spec-control.json");
+            equalMap.put("catalinaBase", separateBase.getAbsolutePath());
+            equalMap.put("sslEnabled", Boolean.FALSE);
+            FileUtil.writeText(specControl, JsonUtil.stringify(equalMap));
+            SmartTomcatLauncher.execute(new String[]{"--action", "materialize", "--spec", specControl.getAbsolutePath()});
+            assertTrue(new File(separateBase, "conf/server.xml").isFile());
+            assertTrue(new File(separateBase, "conf/Catalina/localhost/shop.xml").isFile());
+            assertTrue(Arrays.equals(webXmlBytes, Files.readAllBytes(fWebXml.toPath())));
+            assertTrue(Arrays.equals(loggingBytes, Files.readAllBytes(fLogging.toPath())));
+            assertTrue(Arrays.equals(serverXmlBytes, Files.readAllBytes(fServerXml.toPath())));
+            assertTrue(Arrays.equals(keepCtxBytes, Files.readAllBytes(fKeepCtx.toPath())));
+        } finally {
+            FileUtil.deleteRecursively(tmp);
+        }
     }
 
     private static void assertTrue(boolean condition) {

@@ -9,6 +9,7 @@ import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -28,48 +29,51 @@ public final class SmartTomcatLauncher {
 
     public static void main(String[] args) {
         try {
-            Map<String, String> flags = parseArgs(args);
-            String action = flags.get("action");
-            if (action == null || action.trim().isEmpty()) {
-                fail("Missing required --action flag");
-                return;
-            }
-            switch (action) {
-                case "probe":
-                    handleProbe(flags);
-                    break;
-                case "detect":
-                    handleDetect();
-                    break;
-                case "resolve-classpath":
-                    handleResolveClasspath(flags);
-                    break;
-                case "preview":
-                    handlePreview(flags);
-                    break;
-                case "materialize":
-                    handleMaterialize(flags);
-                    break;
-                case "build":
-                    handleBuild(flags);
-                    break;
-                case "boot":
-                    handleBoot(flags);
-                    break;
-                case "stop":
-                    handleStop(flags);
-                    break;
-                case "clean":
-                    handleClean(flags);
-                    break;
-                case "read-logs":
-                    handleReadLogs(flags);
-                    break;
-                default:
-                    fail("Unknown action: " + action);
-            }
+            execute(args);
         } catch (Exception e) {
             fail(e.getMessage() != null ? e.getMessage() : e.toString());
+        }
+    }
+
+    static void execute(String[] args) throws Exception {
+        Map<String, String> flags = parseArgs(args);
+        String action = flags.get("action");
+        if (action == null || action.trim().isEmpty()) {
+            throw new IllegalArgumentException("Missing required --action flag");
+        }
+        switch (action) {
+            case "probe":
+                handleProbe(flags);
+                break;
+            case "detect":
+                handleDetect();
+                break;
+            case "resolve-classpath":
+                handleResolveClasspath(flags);
+                break;
+            case "preview":
+                handlePreview(flags);
+                break;
+            case "materialize":
+                handleMaterialize(flags);
+                break;
+            case "build":
+                handleBuild(flags);
+                break;
+            case "boot":
+                handleBoot(flags);
+                break;
+            case "stop":
+                handleStop(flags);
+                break;
+            case "clean":
+                handleClean(flags);
+                break;
+            case "read-logs":
+                handleReadLogs(flags);
+                break;
+            default:
+                throw new IllegalArgumentException("Unknown action: " + action);
         }
     }
 
@@ -421,13 +425,47 @@ public final class SmartTomcatLauncher {
         System.out.println(JsonUtil.stringify(out));
     }
 
-    static void cleanCatalinaBaseDirs(File base) throws IOException {
-        if (base == null) {
+    static boolean hasTomcatBootstrapMarker(File dir) throws IOException {
+        if (dir == null) {
+            return false;
+        }
+        if (new File(dir, "bin/bootstrap.jar").exists()) {
+            return true;
+        }
+        File resolved = FileUtil.resolveRealOrCanonical(dir).toFile();
+        return new File(resolved, "bin/bootstrap.jar").exists();
+    }
+
+    static void assertNotTomcatInstallation(File dir) throws IOException {
+        if (dir == null) {
             throw new IllegalArgumentException("Missing catalina-base directory");
         }
-        if (new File(base, "bin/bootstrap.jar").exists()) {
-            throw new IllegalArgumentException("Refusing to clean CATALINA_HOME directory containing bin/bootstrap.jar: " + base);
+        if (hasTomcatBootstrapMarker(dir)) {
+            throw new IllegalArgumentException(
+                    "Refusing unsafe CATALINA_BASE containing bin/bootstrap.jar: " + dir);
         }
+    }
+
+    static void validateIsolatedCatalinaBase(File tomcatHome, File catalinaBase) throws IOException {
+        if (tomcatHome == null || catalinaBase == null) {
+            throw new IllegalArgumentException("Both tomcatHome and catalinaBase are required");
+        }
+        Path realHome = FileUtil.resolveRealOrCanonical(tomcatHome);
+        Path realBase = FileUtil.resolveRealOrCanonical(catalinaBase);
+        if (FileUtil.isSamePath(catalinaBase, tomcatHome)
+                || realBase.startsWith(realHome)
+                || realHome.startsWith(realBase)) {
+            throw new IllegalArgumentException(
+                    "Refusing CATALINA_BASE overlapping with CATALINA_HOME ("
+                            + tomcatHome
+                            + "): "
+                            + catalinaBase);
+        }
+        assertNotTomcatInstallation(catalinaBase);
+    }
+
+    static void cleanCatalinaBaseDirs(File base) throws IOException {
+        assertNotTomcatInstallation(base);
         for (String sub : Arrays.asList("work", "temp", "logs")) {
             File dir = new File(base, sub);
             if (dir.isDirectory()) {
@@ -444,6 +482,7 @@ public final class SmartTomcatLauncher {
         int tail = flags.containsKey("tail") ? Math.max(1, Integer.parseInt(flags.get("tail"))) : 300;
 
         if (clear) {
+            assertNotTomcatInstallation(base);
             if (logsDir.isDirectory()) {
                 FileUtil.deleteContents(logsDir);
             }
@@ -527,6 +566,7 @@ public final class SmartTomcatLauncher {
             throw new IllegalArgumentException("Missing catalinaBase in SmartTomcat launch spec");
         }
         File catalinaBase = new File(rawCatalinaBase);
+        validateIsolatedCatalinaBase(tomcatHome, catalinaBase);
 
         String projectRoot = JsonUtil.str(spec, "projectRoot", "");
         String docBaseRaw = requireStr(spec, "deploymentDir");
@@ -692,6 +732,7 @@ public final class SmartTomcatLauncher {
 
     static void materializeCatalinaBase(Map<String, Object> spec, PreparedConfig prep) throws IOException {
         File base = prep.catalinaBase;
+        validateIsolatedCatalinaBase(prep.tomcatHome, base);
         boolean preserveCustomConf = JsonUtil.bool(spec, "preserveCustomConf", false);
         boolean deployTomcatApps = JsonUtil.bool(spec, "deployTomcatApps", false);
         boolean cleanWorkDir = JsonUtil.bool(spec, "cleanWorkDir", false);

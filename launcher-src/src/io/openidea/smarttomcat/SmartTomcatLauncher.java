@@ -348,18 +348,27 @@ public final class SmartTomcatLauncher {
         }
     }
 
-    private static void runTomcatInChildProcess(
+    static List<String> buildChildTomcatCommand(
             Map<String, Object> spec,
             PreparedConfig prep,
-            String jreHome,
-            boolean passParentEnvs,
-            Map<String, String> envVars,
-            Map<String, String> envOverrides) throws Exception {
+            String jreHome) {
         String javaBin = findJavaBinary(jreHome);
+        boolean childIsJava9Plus = false;
+        if (jreHome != null && !jreHome.trim().isEmpty()) {
+            int releaseMajor = ServerDetector.probeJdkMajorVersion(new File(jreHome.trim()));
+            if (releaseMajor > 0) {
+                childIsJava9Plus = releaseMajor >= 9;
+            } else {
+                childIsJava9Plus = isJava9OrNewer(javaBin);
+            }
+        } else {
+            childIsJava9Plus = isJava9OrNewer(javaBin);
+        }
+
         List<String> cmd = new ArrayList<String>();
         cmd.add(javaBin);
         cmd.add("-XX:+IgnoreUnrecognizedVMOptions");
-        if (isJava9OrNewer(javaBin)) {
+        if (childIsJava9Plus) {
             cmd.add("--add-opens=java.base/java.lang=ALL-UNNAMED");
             cmd.add("--add-opens=java.base/java.io=ALL-UNNAMED");
             cmd.add("--add-opens=java.base/java.util=ALL-UNNAMED");
@@ -386,6 +395,17 @@ public final class SmartTomcatLauncher {
         cmd.add(cp);
         cmd.add("org.apache.catalina.startup.Bootstrap");
         cmd.add("start");
+        return cmd;
+    }
+
+    private static void runTomcatInChildProcess(
+            Map<String, Object> spec,
+            PreparedConfig prep,
+            String jreHome,
+            boolean passParentEnvs,
+            Map<String, String> envVars,
+            Map<String, String> envOverrides) throws Exception {
+        List<String> cmd = buildChildTomcatCommand(spec, prep, jreHome);
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(prep.catalinaBase);

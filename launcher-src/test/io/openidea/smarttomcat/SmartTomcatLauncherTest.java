@@ -31,6 +31,7 @@ public final class SmartTomcatLauncherTest {
         testTcpShutdownAndPortRelease();
         testStopAlreadyStoppedAndServerShutdownInfo();
         testDetectOpenIdeaJdks();
+        testChildTomcatCommandAddOpensByJdkVersion();
         System.out.println("All SmartTomcatLauncherTest assertions passed.");
     }
 
@@ -608,6 +609,62 @@ public final class SmartTomcatLauncherTest {
             assertTrue(found17 != null);
             assertEq("openidea-added", String.valueOf(found17.get("source")));
             assertEq(Integer.valueOf(17), found17.get("majorVersion"));
+        } finally {
+            FileUtil.deleteRecursively(tmp);
+        }
+    }
+
+    private static void testChildTomcatCommandAddOpensByJdkVersion() throws Exception {
+        File tmp = Files.createTempDirectory("smart-tomcat-child-cmd-test").toFile();
+        try {
+            boolean windows = System.getProperty("os.name", "").toLowerCase().contains("win");
+            String javaExeName = windows ? "java.exe" : "java";
+
+            File tomcatHome = new File(tmp, "tomcat");
+            File catalinaBase = new File(tmp, "base");
+            new File(tomcatHome, "bin").mkdirs();
+            new File(catalinaBase, "conf").mkdirs();
+            FileUtil.writeText(new File(catalinaBase, "conf/logging.properties"), "");
+
+            File jdk8 = new File(tmp, "jdk-8");
+            new File(jdk8, "bin").mkdirs();
+            FileUtil.writeText(new File(jdk8, "bin/" + javaExeName), "#!/bin/sh\n");
+            FileUtil.writeText(new File(jdk8, "release"), "JAVA_VERSION=\"1.8.0_402\"\n");
+
+            File jdk21Bundle = new File(tmp, "jdk-21.jdk");
+            File jdk21Home = new File(jdk21Bundle, "Contents/Home");
+            new File(jdk21Home, "bin").mkdirs();
+            FileUtil.writeText(new File(jdk21Home, "bin/" + javaExeName), "#!/bin/sh\n");
+            FileUtil.writeText(new File(jdk21Home, "release"), "JAVA_VERSION=\"21.0.5\"\n");
+
+            SmartTomcatLauncher.PreparedConfig prep = new SmartTomcatLauncher.PreparedConfig();
+            prep.tomcatHome = tomcatHome;
+            prep.catalinaBase = catalinaBase;
+            Map<String, Object> spec = new LinkedHashMap<String, Object>();
+            spec.put("vmOptionsList", Arrays.asList("-Xmx512m"));
+
+            List<String> cmd8 = SmartTomcatLauncher.buildChildTomcatCommand(spec, prep, jdk8.getAbsolutePath());
+            assertEq(new File(jdk8, "bin/" + javaExeName).getAbsolutePath(), cmd8.get(0));
+            for (String arg : cmd8) {
+                assertTrue(!arg.startsWith("--add-opens="));
+            }
+
+            List<String> cmd21 = SmartTomcatLauncher.buildChildTomcatCommand(spec, prep, jdk21Bundle.getAbsolutePath());
+            assertEq(new File(jdk21Home, "bin/" + javaExeName).getAbsolutePath(), cmd21.get(0));
+            assertTrue(cmd21.contains("--add-opens=java.base/java.lang=ALL-UNNAMED"));
+
+            File jdkNoReleaseFailingProbe = new File(tmp, "jdk-broken");
+            new File(jdkNoReleaseFailingProbe, "bin").mkdirs();
+            File brokenJava = new File(jdkNoReleaseFailingProbe, "bin/" + javaExeName);
+            FileUtil.writeText(brokenJava, "#!/bin/sh\nexit 1\n");
+            brokenJava.setExecutable(true);
+
+            List<String> cmdBroken = SmartTomcatLauncher.buildChildTomcatCommand(
+                    spec, prep, jdkNoReleaseFailingProbe.getAbsolutePath());
+            assertEq(brokenJava.getAbsolutePath(), cmdBroken.get(0));
+            for (String arg : cmdBroken) {
+                assertTrue(!arg.startsWith("--add-opens="));
+            }
         } finally {
             FileUtil.deleteRecursively(tmp);
         }

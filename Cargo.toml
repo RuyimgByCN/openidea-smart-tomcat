@@ -1,6 +1,6 @@
 [package]
 name = "openidea-smart-tomcat"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "IntelliJ IDEA-style SmartTomcat plugin for OpenIDEA: zero-WAR-packaging local Tomcat runner with virtual classpath & resources mounting, multi-version Tomcat/TomEE detection (7–11), isolated CATALINA_BASE, live Java Debug & HotSwap, Services integration, and WebView configuration panel."
 license = "Apache-2.0"

@@ -184,16 +184,11 @@ pub fn parse_java_major_version(output: &str) -> Option<u32> {
 }
 
 pub fn detect_java_major_version(project: Option<&Project>) -> Option<u32> {
-    detect_java_major_version_for("java", project)
-}
-
-pub fn detect_java_major_version_for(program: &str, project: Option<&Project>) -> Option<u32> {
-    let prog = program.trim();
-    if prog.is_empty() {
+    let cmd = Command::new("java").arg("-version");
+    let out = host::run_command(&cmd, project, None).ok()?;
+    if out.status != Some(0) {
         return None;
     }
-    let cmd = Command::new(prog).arg("-version");
-    let out = host::run_command(&cmd, project, None).ok()?;
     parse_java_major_version(&out.stderr).or_else(|| parse_java_major_version(&out.stdout))
 }
 
@@ -222,22 +217,6 @@ pub fn derive_openidea_data_dir(plugin_dir: &str) -> Option<String> {
         }
     }
     None
-}
-
-pub fn resolve_java_program(jre_home: &str) -> String {
-    let trimmed = jre_home.trim();
-    if trimmed.is_empty() {
-        return "java".to_owned();
-    }
-    if is_windows_path(trimmed) {
-        return join_host_path(&join_host_path(trimmed, "bin"), "java.exe");
-    }
-    let clean = trimmed.trim_end_matches('/');
-    if clean.ends_with(".jdk") {
-        let bundle_home = join_host_path(&join_host_path(clean, "Contents"), "Home");
-        return join_host_path(&join_host_path(&bundle_home, "bin"), "java");
-    }
-    join_host_path(&join_host_path(clean, "bin"), "java")
 }
 
 pub fn build_java_boot_args(
@@ -670,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn derives_openidea_data_dir_and_java_program() {
+    fn derives_openidea_data_dir() {
         assert_eq!(
             derive_openidea_data_dir(
                 "/Users/demo/Library/Application Support/ai.l0ng.openidea/plugins/.data/ruyimg.smart-tomcat/files"
@@ -684,19 +663,5 @@ mod tests {
             Some("C:\\Users\\demo\\AppData\\Roaming\\ai.l0ng.openidea".to_owned())
         );
         assert_eq!(derive_openidea_data_dir("/tmp/other"), None);
-
-        assert_eq!(resolve_java_program(""), "java");
-        assert_eq!(
-            resolve_java_program("/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home"),
-            "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home/bin/java"
-        );
-        assert_eq!(
-            resolve_java_program("/Library/Java/JavaVirtualMachines/temurin-21.jdk"),
-            "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home/bin/java"
-        );
-        assert_eq!(
-            resolve_java_program("C:\\Program Files\\Eclipse Adoptium\\jdk-21"),
-            "C:\\Program Files\\Eclipse Adoptium\\jdk-21\\bin\\java.exe"
-        );
     }
 }

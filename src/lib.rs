@@ -9,11 +9,10 @@ pub mod xml_gen;
 use crate::console_rules::smart_tomcat_console_rules;
 use crate::gutter::compute_gutter_actions;
 use crate::launcher::{
-    build_java_boot_args, build_module, clean_cache, detect_java_major_version,
-    detect_java_major_version_for, detect_jdks, detect_servers, effective_catalina_base,
-    ensure_launcher_jar, materialize_config, preview_config, probe_server, read_logs,
-    resolve_classpath, resolve_java_program, stop_server, validate_catalina_base_not_home,
-    write_launch_spec,
+    build_java_boot_args, build_module, clean_cache, detect_java_major_version, detect_jdks,
+    detect_servers, effective_catalina_base, ensure_launcher_jar, materialize_config,
+    preview_config, probe_server, read_logs, resolve_classpath, stop_server,
+    validate_catalina_base_not_home, write_launch_spec,
 };
 use crate::model::{
     BeforeLaunchBuild, DependencyCoord, DetectedJdk, LaunchSpec, PreviewResult, ProjectScan,
@@ -107,7 +106,7 @@ impl SmartTomcatPlugin {
         if self.java_major.is_none() {
             self.java_major = detect_java_major_version(project);
         }
-        self.java_major.is_none_or(|major| major >= 9)
+        self.java_major.is_some_and(|major| major >= 9)
     }
 
     fn ensure_jdks_detected(&mut self, project: Option<&Project>, root: &str, force: bool) {
@@ -1800,21 +1799,13 @@ impl LaunchConfigurations for SmartTomcatPlugin {
             let Ok(spec_path) = write_launch_spec(&plugin_dir, &spec) else {
                 continue;
             };
-            let program = resolve_java_program(&cfg.jre_home);
-            let cfg_add_opens = if cfg.jre_home.trim().is_empty() {
-                add_opens
-            } else if let Some(jdk) = self.detected_jdks.iter().find(|j| j.home == cfg.jre_home.trim()) {
-                jdk.major_version == 0 || jdk.major_version >= 9
-            } else {
-                detect_java_major_version_for(&program, None).is_none_or(|m| m >= 9)
-            };
             let args = build_java_boot_args(
                 &launcher_jar,
                 server,
                 &cfg,
                 &catalina_base,
                 &spec_path,
-                cfg_add_opens,
+                add_opens,
             );
             let (safe_env, _) = filter_safe_launch_env(&cfg.env_vars);
             let safe_id = format!("cfg-{}", sanitize_config_id(&cfg.id));
@@ -1835,7 +1826,7 @@ impl LaunchConfigurations for SmartTomcatPlugin {
                     } else {
                         display_name
                     },
-                    program,
+                    program: "java".to_owned(),
                     args,
                     cwd: None,
                     test: false,
@@ -2308,5 +2299,196 @@ mod tests {
             .unwrap();
         // Original stored config must not be overwritten with nested path.
         assert_eq!(plugin.configs[0].catalina_base, "/tmp/review-home/");
+    }
+
+    #[test]
+    fn mock_host_custom_jdk_launch_configurations_stay_on_granted_java() {
+        // Manifest grants ONLY `process:java` (plus standard project/storage/events/net/clipboard).
+        // No `process:/synthetic/...` grants exist.
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+            "build.read",
+            "clipboard",
+            "editor.read",
+            "net:127.0.0.1",
+            "net:localhost",
+        ]);
+        mock.set_project_root(Some("/tmp/custom-jdk-shop"));
+        mock.add_file("/tmp/custom-jdk-shop/src/main/webapp/WEB-INF/web.xml", "<web-app/>");
+
+        let jdks_json = r#"[{
+            "name": "Temurin 21.0.5",
+            "home": "/synthetic/jdk-21",
+            "version": "21.0.5",
+            "majorVersion": 21,
+            "vendor": "Temurin",
+            "source": "openidea-settings",
+            "isProjectDefault": false
+        }]"#;
+
+        // Handler simulates host `java` only: `-version` returns JDK 8; `--action detect-jdks` returns detected JDK 21.
+        mock.on_process("java", move |args, _| {
+            if args.iter().any(|a| a == "-version") {
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: String::new(),
+                    stderr: "openjdk version \"1.8.0_402\"\n".to_owned(),
+                })
+            } else if args.windows(2).any(|w| w == ["--action", "detect-jdks"]) {
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: jdks_json.to_owned(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: "{}".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        });
+
+        let mut plugin = SmartTomcatPlugin::default();
+        let ctx = mock.context("ruyimg.smart-tomcat");
+        plugin.activate(&ctx).unwrap();
+
+        plugin.servers.push(TomcatServer {
+            id: "srv-10".into(),
+            name: "Tomcat 10".into(),
+            tomcat_home: "/opt/tomcat10".into(),
+            version: "10.1.57".into(),
+            major_version: 10,
+            is_tomee: false,
+            default_http_port: 8080,
+            default_admin_port: 8005,
+            is_default: true,
+        });
+
+        // Populate `detected_jdks` through public WebView RPC (`detectJdks`).
+        plugin
+            .handle(
+                "smart-tomcat",
+                ViewEvent::Message(
+                    json!({ "op": "rpc", "id": 1, "method": "detectJdks", "params": {} }).to_string(),
+                ),
+                &mock.invocation(),
+            )
+            .unwrap();
+        assert_eq!(plugin.detected_jdks.len(), 1);
+        assert_eq!(plugin.detected_jdks[0].home, "/synthetic/jdk-21");
+
+        // Store 3 configs: default JDK, manual JDK 8, and detected JDK 21.
+        let mut cfg_default = plugin.create_default_config_for_root("/tmp/custom-jdk-shop", None);
+        cfg_default.name = "Default JDK".into();
+        cfg_default.jre_home = String::new();
+
+        let mut cfg_manual_8 = plugin.create_default_config_for_root("/tmp/custom-jdk-shop", None);
+        cfg_manual_8.name = "Manual JDK 8".into();
+        cfg_manual_8.http_port = 8081;
+        cfg_manual_8.admin_port = 8006;
+        cfg_manual_8.jre_home = "/synthetic/jdk-8".into();
+
+        let mut cfg_detected_21 = plugin.create_default_config_for_root("/tmp/custom-jdk-shop", None);
+        cfg_detected_21.name = "Detected JDK 21".into();
+        cfg_detected_21.http_port = 8082;
+        cfg_detected_21.admin_port = 8007;
+        cfg_detected_21.jre_home = "/synthetic/jdk-21".into();
+
+        plugin.configs = vec![
+            cfg_default.clone(),
+            cfg_manual_8.clone(),
+            cfg_detected_21.clone(),
+        ];
+
+        // Case 1: Host JDK 8 -> ALL configs stay on granted `java` program with no `--add-opens`, preserving `jreHome` in spec.
+        let launch_cfgs = plugin.launch_configurations("/tmp/custom-jdk-shop");
+        assert!(launch_cfgs.iter().all(|c| c.config.program == "java"));
+        for target_cfg in [&cfg_default, &cfg_manual_8, &cfg_detected_21] {
+            let safe_id = format!("cfg-{}", sanitize_config_id(&target_cfg.id));
+            let lc = launch_cfgs
+                .iter()
+                .find(|c| c.config.id == safe_id)
+                .expect("custom-JDK configuration must remain eligible for native launch_configurations");
+            assert_eq!(lc.config.program, "java");
+            assert!(
+                !lc.config.args.iter().any(|a| a.starts_with("--add-opens=")),
+                "host JDK 8 must not receive --add-opens on outer java command"
+            );
+            let spec_flag_pos = lc
+                .config
+                .args
+                .iter()
+                .position(|a| a == "--spec")
+                .expect("--spec flag present");
+            let spec_path = &lc.config.args[spec_flag_pos + 1];
+            let spec_raw = host::fs::read_file(spec_path).expect("spec written to plugin dir");
+            let spec_json: Value = serde_json::from_str(&spec_raw).expect("valid launch spec JSON");
+            assert_eq!(
+                spec_json.get("jreHome").and_then(Value::as_str),
+                Some(target_cfg.jre_home.as_str())
+            );
+        }
+
+        // Case 2: Failed/denied host `java -version` probe must NEVER silently assume JDK 9+.
+        let mut fresh_plugin = SmartTomcatPlugin::default();
+        fresh_plugin.activate(&ctx).unwrap();
+        fresh_plugin.servers = plugin.servers.clone();
+        fresh_plugin.configs = vec![cfg_manual_8.clone(), cfg_detected_21.clone()];
+        mock.on_process("java", |args, _| {
+            if args.iter().any(|a| a == "-version") {
+                Err(Error::Failed("denied in probe".into()))
+            } else {
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: "{}".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        });
+        let failed_probe_cfgs = fresh_plugin.launch_configurations("/tmp/custom-jdk-shop");
+        for target_cfg in [&cfg_manual_8, &cfg_detected_21] {
+            let safe_id = format!("cfg-{}", sanitize_config_id(&target_cfg.id));
+            let lc = failed_probe_cfgs
+                .iter()
+                .find(|c| c.config.id == safe_id)
+                .expect("config must remain eligible on granted java program");
+            assert_eq!(lc.config.program, "java");
+            assert!(
+                !lc.config.args.iter().any(|a| a.starts_with("--add-opens=")),
+                "denied/failed probe must NOT silently assume Java 9+"
+            );
+        }
+
+        // Case 3: Host JDK 21 -> outer granted `java` receives `--add-opens`, while manual JDK 8 keeps `jreHome = /synthetic/jdk-8` in spec.
+        fresh_plugin.java_major = None;
+        mock.on_process("java", |args, _| {
+            if args.iter().any(|a| a == "-version") {
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: String::new(),
+                    stderr: "openjdk version \"21.0.5\" 2024-10-15\n".to_owned(),
+                })
+            } else {
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: "{}".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        });
+        let host21_cfgs = fresh_plugin.launch_configurations("/tmp/custom-jdk-shop");
+        for target_cfg in [&cfg_manual_8, &cfg_detected_21] {
+            let safe_id = format!("cfg-{}", sanitize_config_id(&target_cfg.id));
+            let lc = host21_cfgs
+                .iter()
+                .find(|c| c.config.id == safe_id)
+                .expect("config present under host JDK 21");
+            assert_eq!(lc.config.program, "java");
+            assert!(lc.config.args.iter().any(|a| a.starts_with("--add-opens=")));
+        }
     }
 }

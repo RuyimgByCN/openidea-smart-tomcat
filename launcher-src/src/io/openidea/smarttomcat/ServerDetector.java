@@ -646,6 +646,29 @@ public final class ServerDetector {
         return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
     }
 
+    static int probeJdkMajorVersion(File rawDir) {
+        File resolved = normalizeJdkHome(rawDir);
+        if (resolved == null) {
+            return 0;
+        }
+        File releaseFile = new File(resolved, "release");
+        if (!releaseFile.isFile()) {
+            return 0;
+        }
+        try {
+            String content = FileUtil.readText(releaseFile);
+            for (String rawLine : content.split("\\r?\\n")) {
+                String line = rawLine.trim();
+                if (line.startsWith("JAVA_VERSION=")) {
+                    String ver = unquote(line.substring("JAVA_VERSION=".length()));
+                    return parseJavaMajorFromReleaseVersion(ver);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return 0;
+    }
+
     private static Map<String, Object> probeJdk(File home, String source, boolean isProjectDefault) {
         String javaVersion = "";
         String implementor = "";

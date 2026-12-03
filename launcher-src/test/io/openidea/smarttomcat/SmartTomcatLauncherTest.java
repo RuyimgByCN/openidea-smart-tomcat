@@ -32,6 +32,7 @@ public final class SmartTomcatLauncherTest {
         testStopAlreadyStoppedAndServerShutdownInfo();
         testDetectOpenIdeaJdks();
         testChildTomcatCommandAddOpensByJdkVersion();
+        testOpenIdeaModuleInlineAndAutoJdkResolution();
         System.out.println("All SmartTomcatLauncherTest assertions passed.");
     }
 
@@ -665,6 +666,60 @@ public final class SmartTomcatLauncherTest {
             for (String arg : cmdBroken) {
                 assertTrue(!arg.startsWith("--add-opens="));
             }
+        } finally {
+            FileUtil.deleteRecursively(tmp);
+        }
+    }
+
+    private static void testOpenIdeaModuleInlineAndAutoJdkResolution() throws Exception {
+        File tmp = Files.createTempDirectory("smart-tomcat-auto-jdk-test").toFile();
+        try {
+            boolean windows = System.getProperty("os.name", "").toLowerCase().contains("win");
+            String javaExeName = windows ? "java.exe" : "java";
+
+            File dataDir = new File(tmp, "openidea-data");
+            File jdk11 = new File(dataDir, "tools/jdks/temurin-11");
+            File jdk17 = new File(dataDir, "tools/jdks/temurin-17");
+            File jdk21 = new File(dataDir, "tools/jdks/temurin-21");
+            for (Object[] pair : new Object[][]{{jdk11, "11.0.22"}, {jdk17, "17.0.10"}, {jdk21, "21.0.5"}}) {
+                File dir = (File) pair[0];
+                new File(dir, "bin").mkdirs();
+                FileUtil.writeText(new File(dir, "bin/" + javaExeName), "#!/bin/sh\n");
+                FileUtil.writeText(new File(dir, "release"),
+                        "JAVA_VERSION=\"" + pair[1] + "\"\nIMPLEMENTOR=\"Eclipse Adoptium\"\n");
+            }
+
+            // 1) Inline table [languages] java = { jdk = ... } + module override [projectStructure.modules."web-app"]
+            File proj1 = new File(tmp, "proj-inline");
+            new File(proj1, ".openidea").mkdirs();
+            String proj1Toml = "[languages]\n"
+                    + "java = { jdk = \"" + jdk21.getAbsolutePath().replace("\\", "\\\\") + "/bin/" + javaExeName + "\" }\n"
+                    + "[projectStructure.modules.\"web-app\"]\n"
+                    + "jdk = \"" + jdk11.getAbsolutePath().replace("\\", "\\\\") + "\"\n";
+            FileUtil.writeText(new File(proj1, ".openidea/settings.toml"), proj1Toml);
+
+            Map<String, Object> rootDefault = ServerDetector.resolveEffectiveProjectJdk(proj1, dataDir, ".");
+            assertTrue(rootDefault != null);
+            assertEq(jdk21.getCanonicalPath(), String.valueOf(rootDefault.get("home")));
+            assertEq("project", String.valueOf(rootDefault.get("source")));
+
+            Map<String, Object> modDefault = ServerDetector.resolveEffectiveProjectJdk(proj1, dataDir, "web-app");
+            assertTrue(modDefault != null);
+            assertEq(jdk11.getCanonicalPath(), String.valueOf(modDefault.get("home")));
+            assertEq("project-module", String.valueOf(modDefault.get("source")));
+
+            // 2) Auto mode (no explicit jdk in settings.toml) -> inferred from pom.xml <java.version>17</java.version>
+            File projAuto = new File(tmp, "proj-auto");
+            projAuto.mkdirs();
+            FileUtil.writeText(
+                    new File(projAuto, "pom.xml"),
+                    "<project><properties><java.version>17</java.version></properties></project>"
+            );
+            Map<String, Object> autoResolved = ServerDetector.resolveEffectiveProjectJdk(projAuto, dataDir, ".");
+            assertTrue(autoResolved != null);
+            assertEq(jdk17.getCanonicalPath(), String.valueOf(autoResolved.get("home")));
+            assertEq("project-auto", String.valueOf(autoResolved.get("source")));
+            assertEq(Boolean.TRUE, autoResolved.get("isProjectDefault"));
         } finally {
             FileUtil.deleteRecursively(tmp);
         }

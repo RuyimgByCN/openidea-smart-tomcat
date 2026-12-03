@@ -1,7 +1,7 @@
 {
   "SmartTomcat": "SmartTomcat",
   "IntelliJ IDEA-style SmartTomcat plugin for OpenIDEA: zero-WAR-packaging local Tomcat runner with virtual classpath & resources mounting (Tomcat 7–11 & TomEE), isolated CATALINA_BASE, auto server detection & IDEA import, live Java Debug & HotSwap, Services tool window, console log highlighting, and WebView configuration panel.": "面向 OpenIDEA 的 IntelliJ IDEA 风格 SmartTomcat 插件：无需打包 WAR 的本地 Tomcat 运行器，支持 Tomcat 7–11 与 TomEE 虚拟类路径/资源挂载、隔离 CATALINA_BASE、自动探测服务器与导入 IDEA 配置、Java 断点调试与热替换 (HotSwap)、Services 服务面板、控制台日志高亮以及 WebView 配置界面。",
-  "0.1.4 — Keep native launch configurations on the approved java program so custom/OpenIDEA JDK configs remain eligible for native Run/Debug, probe custom JDKs via <home>/release metadata inside the launcher without assuming JDK 9+ on failed probes, plus v0.1.3 start/stop Connection refused fixes and OpenIDEA JDK selection.": "0.1.4 — 保持原生运行配置使用已授权的 java 程序以确保自定义/OpenIDEA JDK 配置可正常参与原生运行与调试，在启动器内优先通过 <home>/release 元数据识别目标 JDK 版本（探测失败时不默认按 JDK 9+ 处理），并包含 0.1.3 启停 Connection refused 修复与 OpenIDEA JDK 选择功能。",
+  "0.2.0 — Add native Run/Debug Configurations UI via contributes.runConfigTypes (API 1.20) with prepareCommand and DirectStop, and automatically detect & apply OpenIDEA Project/Module/Auto JDKs (.openidea/settings.toml, module overrides, Auto build/tool hints) when JDK / Custom JRE is left on Default.": "0.2.0 — 接入 API 1.20 原生 Run/Debug Configurations 配置表单（contributes.runConfigTypes、prepareCommand 与 DirectStop 优雅停止），并在留空默认时自动识别与使用 OpenIDEA 项目/模块/Auto 推断 JDK（支持 .openidea/settings.toml、模块 JDK 覆盖及 Maven/Gradle/版本文件自动推断）。",
   "SmartTomcat Servers & Configurations": "SmartTomcat 服务器与运行配置",
   "SmartTomcat: Open Panel": "SmartTomcat：打开配置面板",
   "SmartTomcat: Manage Tomcat Servers": "SmartTomcat：管理 Tomcat 服务器",
@@ -21,6 +21,9 @@
   "SmartTomcat: Run Webapp Here": "SmartTomcat：在此运行 Web 应用",
   "SmartTomcat: Debug Webapp Here": "SmartTomcat：在此调试 Web 应用",
   "SmartTomcat: Create Configuration from Here": "SmartTomcat：从当前位置创建配置",
+  "SmartTomcat: Prepare Run Configuration": "SmartTomcat：准备运行配置",
+  "Run and debug local web applications on Apache Tomcat or TomEE without WAR packaging.": "在本地 Apache Tomcat 或 TomEE 上运行和调试 Web 应用，无需打包 WAR。",
+  "Servers": "服务器",
   "Display language": "显示语言",
   "UI language for the SmartTomcat panel. Use auto to follow OpenIDEA's UI language.": "SmartTomcat 面板界面语言。选择 auto 时跟随 OpenIDEA 默认界面语言。",
   "Default HTTP port": "默认 HTTP 端口",

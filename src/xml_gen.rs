@@ -160,6 +160,7 @@ mod tests {
             preserve_custom_conf: false,
             jre_home: String::new(),
             before_launch_build: "none".into(),
+            open_idea_data_dir: String::new(),
             dependencies: vec![],
             sibling_modules: vec![],
             env_vars: BTreeMap::new(),

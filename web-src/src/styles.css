@@ -481,12 +481,20 @@ body,
 }
 
 .config-editor,
-.tab-stack {
+.tab-stack,
+.run-config-form-shell {
   display: flex;
   flex-direction: column;
   gap: 8px;
   min-width: 0;
   max-width: 100%;
+}
+
+.run-config-form-shell {
+  padding: 10px 12px;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .banner {

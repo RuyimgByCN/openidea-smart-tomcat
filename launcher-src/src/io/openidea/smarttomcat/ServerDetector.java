@@ -19,6 +19,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -357,37 +359,73 @@ public final class ServerDetector {
     }
 
     public static List<Map<String, Object>> detectJdks(File projectRoot, File openIdeaDataDir) {
+        return detectJdks(projectRoot, openIdeaDataDir, null);
+    }
+
+    public static List<Map<String, Object>> detectJdks(
+            File projectRoot,
+            File openIdeaDataDir,
+            String modulePath) {
         File resolvedDataDir = resolveOpenIdeaDataDir(openIdeaDataDir);
         Map<String, Map<String, Object>> byCanonicalHome = new LinkedHashMap<String, Map<String, Object>>();
 
-        boolean hasProjectDefault = false;
+        String normModule = normalizeModuleKey(modulePath);
+        boolean hasExplicitDefault = false;
+
         if (projectRoot != null && projectRoot.isDirectory()) {
             JavaTomlSettings projSettings = parseJavaSettingsToml(new File(projectRoot, ".openidea/settings.toml"));
+
+            // 1. Module-level SDK override matching active modulePath takes highest priority
+            if (!normModule.isEmpty()) {
+                String modJdkRaw = projSettings.moduleJdks.get(normModule);
+                if (modJdkRaw != null && !modJdkRaw.isEmpty()) {
+                    File modJdkHome = resolveJdkSettingPath(projectRoot, modJdkRaw);
+                    if (modJdkHome != null && addJdkCandidate(byCanonicalHome, modJdkHome, "project-module", true)) {
+                        hasExplicitDefault = true;
+                    }
+                }
+            }
+            for (Map.Entry<String, String> modEntry : projSettings.moduleJdks.entrySet()) {
+                File modJdkHome = resolveJdkSettingPath(projectRoot, modEntry.getValue());
+                if (modJdkHome != null) {
+                    addJdkCandidate(byCanonicalHome, modJdkHome, "project-module", false);
+                }
+            }
+
+            // 2. Project-level SDK (Settings / Project Structure › Project › SDK)
             if (!projSettings.jdk.isEmpty()) {
-                if (addJdkCandidate(byCanonicalHome, expandHomePath(projSettings.jdk), "project", true)) {
-                    hasProjectDefault = true;
+                File projJdkHome = resolveJdkSettingPath(projectRoot, projSettings.jdk);
+                if (projJdkHome != null && addJdkCandidate(byCanonicalHome, projJdkHome, "project", !hasExplicitDefault)) {
+                    hasExplicitDefault = true;
                 }
             }
             if (!projSettings.jdtlsJdk.isEmpty()) {
-                addJdkCandidate(byCanonicalHome, expandHomePath(projSettings.jdtlsJdk), "project", false);
+                File jdtlsHome = resolveJdkSettingPath(projectRoot, projSettings.jdtlsJdk);
+                if (jdtlsHome != null) {
+                    addJdkCandidate(byCanonicalHome, jdtlsHome, "project", false);
+                }
             }
         }
 
         if (resolvedDataDir != null) {
             JavaTomlSettings globalSettings = parseJavaSettingsToml(new File(resolvedDataDir, "settings.toml"));
             if (!globalSettings.jdk.isEmpty()) {
-                addJdkCandidate(
-                        byCanonicalHome,
-                        expandHomePath(globalSettings.jdk),
-                        "openidea-settings",
-                        !hasProjectDefault
-                );
+                File globalHome = resolveJdkSettingPath(projectRoot, globalSettings.jdk);
+                if (globalHome != null && addJdkCandidate(byCanonicalHome, globalHome, "openidea-settings", !hasExplicitDefault)) {
+                    hasExplicitDefault = true;
+                }
             }
             for (String added : globalSettings.addedJdks) {
-                addJdkCandidate(byCanonicalHome, expandHomePath(added), "openidea-added", false);
+                File addedHome = resolveJdkSettingPath(projectRoot, added);
+                if (addedHome != null) {
+                    addJdkCandidate(byCanonicalHome, addedHome, "openidea-added", false);
+                }
             }
             if (!globalSettings.jdtlsJdk.isEmpty()) {
-                addJdkCandidate(byCanonicalHome, expandHomePath(globalSettings.jdtlsJdk), "openidea-settings", false);
+                File jdtlsHome = resolveJdkSettingPath(projectRoot, globalSettings.jdtlsJdk);
+                if (jdtlsHome != null) {
+                    addJdkCandidate(byCanonicalHome, jdtlsHome, "openidea-settings", false);
+                }
             }
 
             scanJdkSubdirs(byCanonicalHome, new File(resolvedDataDir, "tools/jdks"), "openidea-download");
@@ -448,6 +486,17 @@ public final class ServerDetector {
             }
         }
 
+        if (!hasExplicitDefault && projectRoot != null && projectRoot.isDirectory()) {
+            AutoJdkHint hint = detectProjectAutoJavaHint(projectRoot, normModule);
+            if (hint != null && hint.majorVersion > 0) {
+                Map<String, Object> bestAuto = pickBestAutoJdk(byCanonicalHome.values(), hint);
+                if (bestAuto != null) {
+                    bestAuto.put("isProjectDefault", Boolean.TRUE);
+                    bestAuto.put("source", "project-auto");
+                }
+            }
+        }
+
         List<Map<String, Object>> results = new ArrayList<Map<String, Object>>(byCanonicalHome.values());
         Collections.sort(results, new Comparator<Map<String, Object>>() {
             @Override
@@ -475,23 +524,42 @@ public final class ServerDetector {
         return results;
     }
 
+    static Map<String, Object> resolveEffectiveProjectJdk(
+            File projectRoot,
+            File openIdeaDataDir,
+            String modulePath) {
+        List<Map<String, Object>> jdks = detectJdks(projectRoot, openIdeaDataDir, modulePath);
+        for (Map<String, Object> item : jdks) {
+            if (Boolean.TRUE.equals(item.get("isProjectDefault"))) {
+                return item;
+            }
+        }
+        return null;
+    }
+
     private static int jdkSourceRank(String source) {
-        if ("project".equals(source)) {
+        if ("project-module".equals(source)) {
             return 0;
         }
-        if ("openidea-settings".equals(source)) {
+        if ("project".equals(source)) {
             return 1;
         }
-        if ("openidea-added".equals(source)) {
+        if ("openidea-settings".equals(source)) {
             return 2;
         }
-        if ("openidea-download".equals(source)) {
+        if ("project-auto".equals(source)) {
             return 3;
         }
-        if ("java-home".equals(source)) {
+        if ("openidea-added".equals(source)) {
             return 4;
         }
-        return 5;
+        if ("openidea-download".equals(source)) {
+            return 5;
+        }
+        if ("java-home".equals(source)) {
+            return 6;
+        }
+        return 7;
     }
 
     private static File resolveOpenIdeaDataDir(File explicit) {
@@ -808,6 +876,334 @@ public final class ServerDetector {
         String jdk = "";
         String jdtlsJdk = "";
         final List<String> addedJdks = new ArrayList<String>();
+        final Map<String, String> moduleJdks = new LinkedHashMap<String, String>();
+    }
+
+    static final class AutoJdkHint {
+        final int majorVersion;
+        final String vendorHint;
+
+        AutoJdkHint(int majorVersion, String vendorHint) {
+            this.majorVersion = majorVersion;
+            this.vendorHint = vendorHint == null ? "" : vendorHint;
+        }
+    }
+
+    static String normalizeModuleKey(String raw) {
+        if (raw == null) {
+            return ".";
+        }
+        String s = raw.trim().replace('\\', '/');
+        while (s.startsWith("./")) {
+            s = s.substring(2);
+        }
+        while (s.length() > 1 && s.endsWith("/")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        return s.isEmpty() ? "." : s;
+    }
+
+    static File resolveJdkSettingPath(File projectRoot, String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return null;
+        }
+        File candidate = expandHomePath(raw.trim());
+        if (!candidate.isAbsolute() && projectRoot != null) {
+            candidate = new File(projectRoot, candidate.getPath());
+        }
+        File cur = candidate;
+        for (int i = 0; i < 3 && cur != null; i++) {
+            File normalized = normalizeJdkHome(cur);
+            if (normalized != null) {
+                return normalized;
+            }
+            cur = cur.getParentFile();
+        }
+        return null;
+    }
+
+    private static Map<String, Object> pickBestAutoJdk(
+            java.util.Collection<Map<String, Object>> candidates,
+            AutoJdkHint hint) {
+        Map<String, Object> best = null;
+        int bestScore = Integer.MIN_VALUE;
+        String lowerVendorHint = hint.vendorHint.toLowerCase(Locale.ROOT);
+        for (Map<String, Object> item : candidates) {
+            int maj = item.get("majorVersion") instanceof Number ? ((Number) item.get("majorVersion")).intValue() : 0;
+            if (maj != hint.majorVersion) {
+                continue;
+            }
+            int score = 100 - jdkSourceRank((String) item.get("source")) * 10;
+            if (!lowerVendorHint.isEmpty()) {
+                String vendor = String.valueOf(item.get("vendor")).toLowerCase(Locale.ROOT);
+                String name = String.valueOf(item.get("name")).toLowerCase(Locale.ROOT);
+                if (vendor.contains(lowerVendorHint) || name.contains(lowerVendorHint)) {
+                    score += 50;
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                best = item;
+            }
+        }
+        return best;
+    }
+
+    static AutoJdkHint detectProjectAutoJavaHint(File projectRoot, String normModule) {
+        if (projectRoot == null || !projectRoot.isDirectory()) {
+            return null;
+        }
+        List<File> dirs = new ArrayList<File>();
+        if (normModule != null && !normModule.isEmpty() && !".".equals(normModule)) {
+            File modDir = new File(projectRoot, normModule);
+            if (modDir.isDirectory()) {
+                dirs.add(modDir);
+            }
+        }
+        dirs.add(projectRoot);
+
+        for (File dir : dirs) {
+            AutoJdkHint h = parseJavaVersionFileHint(new File(dir, ".java-version"));
+            if (h != null) return h;
+            h = parseSdkmanrcHint(new File(dir, ".sdkmanrc"));
+            if (h != null) return h;
+            h = parseToolVersionsHint(new File(dir, ".tool-versions"));
+            if (h != null) return h;
+            h = parseMiseTomlHint(new File(dir, "mise.toml"));
+            if (h != null) return h;
+            h = parseMiseTomlHint(new File(dir, ".mise.toml"));
+            if (h != null) return h;
+        }
+
+        AutoJdkHint miscHint = parseIdeaMiscXmlHint(new File(projectRoot, ".idea/misc.xml"));
+        if (miscHint != null) {
+            return miscHint;
+        }
+
+        for (File dir : dirs) {
+            AutoJdkHint pomHint = parsePomXmlJavaHint(new File(dir, "pom.xml"));
+            if (pomHint != null) return pomHint;
+            AutoJdkHint gradleHint = parseGradleJavaHint(new File(dir, "build.gradle"));
+            if (gradleHint != null) return gradleHint;
+            gradleHint = parseGradleJavaHint(new File(dir, "build.gradle.kts"));
+            if (gradleHint != null) return gradleHint;
+        }
+        return null;
+    }
+
+    private static AutoJdkHint parseVersionSpecHint(String rawSpec) {
+        if (rawSpec == null || rawSpec.trim().isEmpty()) {
+            return null;
+        }
+        String s = rawSpec.trim();
+        String lower = s.toLowerCase(Locale.ROOT);
+        String vendorHint = "";
+        if (lower.contains("tem") || lower.contains("temurin") || lower.contains("adoptium")) vendorHint = "temurin";
+        else if (lower.contains("amzn") || lower.contains("corretto")) vendorHint = "corretto";
+        else if (lower.contains("zulu")) vendorHint = "zulu";
+        else if (lower.contains("librca") || lower.contains("liberica")) vendorHint = "liberica";
+        else if (lower.contains("jbr")) vendorHint = "jbr";
+        else if (lower.contains("ms") || lower.contains("microsoft")) vendorHint = "microsoft";
+        else if (lower.contains("sem") || lower.contains("semeru")) vendorHint = "semeru";
+        else if (lower.contains("sap")) vendorHint = "sapmachine";
+        else if (lower.contains("oracle")) vendorHint = "oracle";
+
+        // Prefer 1.<n> first, else first 1..2 digit major token
+        Matcher m = Pattern.compile("(?:^|[^0-9])(1\\.[78]|(?:[89]|[1-3][0-9]))(?:[^0-9]|$)").matcher(s);
+        if (m.find()) {
+            int major = parseJavaMajorFromReleaseVersion(m.group(1));
+            if (major >= 7) {
+                return new AutoJdkHint(major, vendorHint);
+            }
+        }
+        return null;
+    }
+
+    private static AutoJdkHint parseJavaVersionFileHint(File file) {
+        if (!file.isFile()) return null;
+        try {
+            for (String line : FileUtil.readText(file).split("\\r?\\n")) {
+                String clean = line.trim();
+                if (!clean.isEmpty() && !clean.startsWith("#")) {
+                    return parseVersionSpecHint(clean);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static AutoJdkHint parseSdkmanrcHint(File file) {
+        if (!file.isFile()) return null;
+        try {
+            for (String raw : FileUtil.readText(file).split("\\r?\\n")) {
+                String line = stripTomlComment(raw).trim();
+                if (line.startsWith("java=")) {
+                    return parseVersionSpecHint(line.substring("java=".length()));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static AutoJdkHint parseToolVersionsHint(File file) {
+        if (!file.isFile()) return null;
+        try {
+            for (String raw : FileUtil.readText(file).split("\\r?\\n")) {
+                String line = stripTomlComment(raw).trim();
+                if (line.startsWith("java ") || line.startsWith("java\t")) {
+                    return parseVersionSpecHint(line.substring(4).trim());
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static AutoJdkHint parseMiseTomlHint(File file) {
+        if (!file.isFile()) return null;
+        try {
+            String section = "";
+            for (String raw : TomcatXmlUtil.stripBom(FileUtil.readText(file)).split("\\r?\\n")) {
+                String clean = stripTomlComment(raw).trim();
+                if (clean.isEmpty()) continue;
+                if (clean.startsWith("[") && clean.endsWith("]")) {
+                    section = clean.substring(1, clean.length() - 1).trim();
+                    continue;
+                }
+                int eq = clean.indexOf('=');
+                if (eq <= 0) continue;
+                String key = clean.substring(0, eq).trim();
+                String val = clean.substring(eq + 1).trim();
+                if (("tools".equals(section) && "java".equals(key))
+                        || (section.isEmpty() && "tools.java".equals(key))) {
+                    String s = parseTomlStringValue(val);
+                    if (s.isEmpty() && val.startsWith("[")) {
+                        List<String> arr = new ArrayList<String>();
+                        extractTomlStringArray(val, arr);
+                        if (!arr.isEmpty()) s = arr.get(0);
+                    }
+                    AutoJdkHint h = parseVersionSpecHint(s);
+                    if (h != null) return h;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static AutoJdkHint parseIdeaMiscXmlHint(File miscXml) {
+        if (!miscXml.isFile()) return null;
+        try {
+            DocumentBuilder builder = TomcatXmlUtil.newSafeDocumentBuilder();
+            Document doc = builder.parse(new InputSource(new StringReader(TomcatXmlUtil.stripBom(FileUtil.readText(miscXml)))));
+            NodeList components = doc.getElementsByTagName("component");
+            for (int i = 0; i < components.getLength(); i++) {
+                if (!(components.item(i) instanceof Element)) continue;
+                Element el = (Element) components.item(i);
+                if ("ProjectRootManager".equals(el.getAttribute("name"))) {
+                    String jdkName = el.getAttribute("project-jdk-name");
+                    AutoJdkHint h = parseVersionSpecHint(jdkName);
+                    if (h != null) return h;
+                    String langLevel = el.getAttribute("languageLevel");
+                    if (langLevel.startsWith("JDK_")) {
+                        return parseVersionSpecHint(langLevel.substring(4).replace('_', '.'));
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static AutoJdkHint parsePomXmlJavaHint(File pomXml) {
+        if (!pomXml.isFile()) return null;
+        try {
+            DocumentBuilder builder = TomcatXmlUtil.newSafeDocumentBuilder();
+            Document doc = builder.parse(new InputSource(new StringReader(TomcatXmlUtil.stripBom(FileUtil.readText(pomXml)))));
+            Map<String, String> props = new LinkedHashMap<String, String>();
+            NodeList propsNodes = doc.getElementsByTagName("properties");
+            for (int i = 0; i < propsNodes.getLength(); i++) {
+                if (!(propsNodes.item(i) instanceof Element)) continue;
+                NodeList children = propsNodes.item(i).getChildNodes();
+                for (int j = 0; j < children.getLength(); j++) {
+                    if (children.item(j) instanceof Element) {
+                        Element child = (Element) children.item(j);
+                        String text = child.getTextContent();
+                        if (text != null && !text.trim().isEmpty()) {
+                            props.put(child.getTagName().trim(), text.trim());
+                        }
+                    }
+                }
+            }
+
+            String[] candidateKeys = new String[]{
+                    "maven.compiler.release",
+                    "java.version",
+                    "jdk.version",
+                    "maven.compiler.target",
+                    "maven.compiler.source"
+            };
+            for (String key : candidateKeys) {
+                String val = resolvePomProperty(props.get(key), props);
+                AutoJdkHint h = parseVersionSpecHint(val);
+                if (h != null) return h;
+            }
+
+            NodeList pluginNames = doc.getElementsByTagName("artifactId");
+            for (int i = 0; i < pluginNames.getLength(); i++) {
+                String txt = pluginNames.item(i).getTextContent();
+                if (txt != null && "maven-compiler-plugin".equals(txt.trim())) {
+                    org.w3c.dom.Node pluginEl = pluginNames.item(i).getParentNode();
+                    if (pluginEl instanceof Element) {
+                        for (String tag : new String[]{"release", "target", "source"}) {
+                            NodeList list = ((Element) pluginEl).getElementsByTagName(tag);
+                            if (list.getLength() > 0) {
+                                String raw = resolvePomProperty(list.item(0).getTextContent(), props);
+                                AutoJdkHint h = parseVersionSpecHint(raw);
+                                if (h != null) return h;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static String resolvePomProperty(String raw, Map<String, String> props) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        for (int depth = 0; depth < 3 && s.startsWith("${") && s.endsWith("}"); depth++) {
+            String ref = s.substring(2, s.length() - 1).trim();
+            String resolved = props.get(ref);
+            if (resolved == null) break;
+            s = resolved.trim();
+        }
+        return s;
+    }
+
+    private static AutoJdkHint parseGradleJavaHint(File gradleFile) {
+        if (!gradleFile.isFile()) return null;
+        try {
+            String text = FileUtil.readText(gradleFile);
+            Pattern[] patterns = new Pattern[]{
+                    Pattern.compile("JavaLanguageVersion\\.of\\(\\s*[\"']?(\\d+(?:\\.\\d+)?)[\"']?\\s*\\)"),
+                    Pattern.compile("JavaVersion\\.VERSION_(1_[78]|\\d+)"),
+                    Pattern.compile("(?:sourceCompatibility|targetCompatibility)\\s*=\\s*[\"']?(?:JavaVersion\\.VERSION_)?(1[._][78]|\\d+)[\"']?")
+            };
+            for (Pattern p : patterns) {
+                Matcher m = p.matcher(text);
+                if (m.find()) {
+                    AutoJdkHint h = parseVersionSpecHint(m.group(1).replace('_', '.'));
+                    if (h != null) return h;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     static JavaTomlSettings parseJavaSettingsToml(File tomlFile) {
@@ -839,33 +1235,58 @@ public final class ServerDetector {
                     currentSection = clean.substring(1, clean.length() - 1).trim();
                     continue;
                 }
-                if (!"languages.java".equals(currentSection)) {
-                    continue;
-                }
                 int eq = clean.indexOf('=');
                 if (eq <= 0) {
                     continue;
                 }
                 String key = clean.substring(0, eq).trim();
                 String val = clean.substring(eq + 1).trim();
-                if ("jdk".equals(key)) {
-                    String parsed = parseTomlStringValue(val);
-                    if (!parsed.isEmpty()) {
-                        out.jdk = parsed;
+
+                // Global or project root dotted keys: languages.java.jdk = "..."
+                if (currentSection.isEmpty() && key.startsWith("languages.java.")) {
+                    String subKey = key.substring("languages.java.".length()).trim();
+                    applyLanguagesJavaEntry(out, subKey, val);
+                    continue;
+                }
+
+                if ("languages".equals(currentSection)) {
+                    if ("java".equals(key) && val.startsWith("{") && val.endsWith("}")) {
+                        applyInlineTableToLanguagesJava(out, val);
+                    } else if (key.startsWith("java.")) {
+                        applyLanguagesJavaEntry(out, key.substring("java.".length()).trim(), val);
                     }
-                } else if ("jdtlsJdk".equals(key) || "jdtls_jdk".equals(key)) {
-                    String parsed = parseTomlStringValue(val);
-                    if (!parsed.isEmpty()) {
-                        out.jdtlsJdk = parsed;
+                    continue;
+                }
+
+                if ("languages.java".equals(currentSection)) {
+                    if (("addedJdks".equals(key) || "added_jdks".equals(key))
+                            && val.startsWith("[")
+                            && !hasClosingBracketOutsideStrings(val)) {
+                        pendingArrayKey = key;
+                        arrayBuf.setLength(0);
+                        arrayBuf.append(val);
+                    } else {
+                        applyLanguagesJavaEntry(out, key, val);
                     }
-                } else if ("addedJdks".equals(key) || "added_jdks".equals(key)) {
-                    if (val.startsWith("[")) {
-                        if (hasClosingBracketOutsideStrings(val)) {
-                            extractTomlStringArray(val, out.addedJdks);
-                        } else {
-                            pendingArrayKey = key;
-                            arrayBuf.setLength(0);
-                            arrayBuf.append(val);
+                    continue;
+                }
+
+                if ("projectStructure.modules".equals(currentSection) && val.startsWith("{") && val.endsWith("}")) {
+                    String modKey = normalizeModuleKey(unquoteTomlKey(key));
+                    String modJdk = extractInlineField(val, "jdk");
+                    if (!modJdk.isEmpty()) {
+                        out.moduleJdks.put(modKey, modJdk);
+                    }
+                    continue;
+                }
+
+                String modSectionPrefix = "projectStructure.modules.";
+                if (currentSection.startsWith(modSectionPrefix) && "jdk".equals(key)) {
+                    String rawMod = currentSection.substring(modSectionPrefix.length()).trim();
+                    if (!rawMod.isEmpty()) {
+                        String parsed = parseTomlStringValue(val);
+                        if (!parsed.isEmpty()) {
+                            out.moduleJdks.put(normalizeModuleKey(unquoteTomlKey(rawMod)), parsed);
                         }
                     }
                 }
@@ -873,6 +1294,99 @@ public final class ServerDetector {
         } catch (Exception ignored) {
         }
         return out;
+    }
+
+    private static void applyLanguagesJavaEntry(JavaTomlSettings out, String key, String val) {
+        if ("jdk".equals(key)) {
+            String parsed = parseTomlStringValue(val);
+            if (!parsed.isEmpty()) {
+                out.jdk = parsed;
+            }
+        } else if ("jdtlsJdk".equals(key) || "jdtls_jdk".equals(key)) {
+            String parsed = parseTomlStringValue(val);
+            if (!parsed.isEmpty()) {
+                out.jdtlsJdk = parsed;
+            }
+        } else if ("addedJdks".equals(key) || "added_jdks".equals(key)) {
+            if (val.startsWith("[")) {
+                extractTomlStringArray(val, out.addedJdks);
+            }
+        }
+    }
+
+    private static void applyInlineTableToLanguagesJava(JavaTomlSettings out, String inlineTable) {
+        String jdkVal = extractInlineField(inlineTable, "jdk");
+        if (!jdkVal.isEmpty()) {
+            out.jdk = jdkVal;
+        }
+        String jdtlsVal = extractInlineField(inlineTable, "jdtlsJdk");
+        if (jdtlsVal.isEmpty()) {
+            jdtlsVal = extractInlineField(inlineTable, "jdtls_jdk");
+        }
+        if (!jdtlsVal.isEmpty()) {
+            out.jdtlsJdk = jdtlsVal;
+        }
+        for (String part : splitTopLevelComma(inlineTable.substring(1, inlineTable.length() - 1))) {
+            int eq = part.indexOf('=');
+            if (eq <= 0) continue;
+            String k = part.substring(0, eq).trim();
+            String v = part.substring(eq + 1).trim();
+            if (("addedJdks".equals(k) || "added_jdks".equals(k)) && v.startsWith("[")) {
+                extractTomlStringArray(v, out.addedJdks);
+            }
+        }
+    }
+
+    private static String extractInlineField(String inlineTable, String fieldName) {
+        if (inlineTable == null || inlineTable.length() < 2) {
+            return "";
+        }
+        String body = inlineTable.substring(1, inlineTable.length() - 1);
+        for (String part : splitTopLevelComma(body)) {
+            int eq = part.indexOf('=');
+            if (eq <= 0) continue;
+            String k = unquoteTomlKey(part.substring(0, eq).trim());
+            if (fieldName.equals(k)) {
+                return parseTomlStringValue(part.substring(eq + 1).trim());
+            }
+        }
+        return "";
+    }
+
+    private static List<String> splitTopLevelComma(String s) {
+        List<String> out = new ArrayList<String>();
+        boolean inDouble = false;
+        boolean inSingle = false;
+        int bracketDepth = 0;
+        int start = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\' && inDouble && i + 1 < s.length()) {
+                i++;
+                continue;
+            }
+            if (c == '"' && !inSingle) inDouble = !inDouble;
+            else if (c == '\'' && !inDouble) inSingle = !inSingle;
+            else if (!inDouble && !inSingle) {
+                if (c == '[') bracketDepth++;
+                else if (c == ']' && bracketDepth > 0) bracketDepth--;
+                else if (c == ',' && bracketDepth == 0) {
+                    out.add(s.substring(start, i).trim());
+                    start = i + 1;
+                }
+            }
+        }
+        String tail = s.substring(start).trim();
+        if (!tail.isEmpty()) out.add(tail);
+        return out;
+    }
+
+    private static String unquoteTomlKey(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        if (s.length() >= 2 && ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'")))) {
+            return s.substring(1, s.length() - 1);
+        }
+        return s;
     }
 
     private static String stripTomlComment(String line) {

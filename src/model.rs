@@ -205,6 +205,8 @@ pub struct LaunchSpec {
     pub preserve_custom_conf: bool,
     pub jre_home: String,
     pub before_launch_build: String,
+    #[serde(default)]
+    pub open_idea_data_dir: String,
     pub dependencies: Vec<DependencyCoord>,
     pub sibling_modules: Vec<String>,
     #[serde(default)]
@@ -488,7 +490,21 @@ pub fn parse_vm_options(raw: &str) -> Vec<String> {
 
 pub fn is_commonly_inherited_env(name: &str) -> bool {
     let upper = name.trim().to_ascii_uppercase();
-    if upper.is_empty() || upper.starts_with("LC_") || upper.starts_with("XDG_") {
+    if upper.is_empty()
+        || upper.starts_with("LC_")
+        || upper.starts_with("XDG_")
+        || matches!(
+            upper.as_str(),
+            "LD_PRELOAD"
+                | "LD_AUDIT"
+                | "LD_LIBRARY_PATH"
+                | "DYLD_INSERT_LIBRARIES"
+                | "DYLD_LIBRARY_PATH"
+                | "DYLD_FRAMEWORK_PATH"
+                | "DYLD_FALLBACK_LIBRARY_PATH"
+                | "DYLD_FALLBACK_FRAMEWORK_PATH"
+        )
+    {
         return true;
     }
     matches!(

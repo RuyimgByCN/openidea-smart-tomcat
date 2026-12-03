@@ -1,8 +1,43 @@
-import { DEMO_SNAPSHOT, type InitPayload, type SmartTomcatConfig, type TomcatServer } from "./types";
+import {
+  DEMO_SNAPSHOT,
+  type BeforeLaunchBuild,
+  type DetectedJdk,
+  type InitPayload,
+  type SmartTomcatConfig,
+  type TomcatServer,
+} from "./types";
 
 export interface OpenIdeaTheme {
   dark: boolean;
   vars: Record<string, string>;
+}
+
+export interface RunConfigFormSnapshot {
+  id: string;
+  name: string;
+  kind: string;
+  typeId: string;
+  command: string;
+  args: string[];
+  cwd: string | null;
+  env: Record<string, string>;
+  params: Record<string, string>;
+  debugAdapter: string | null;
+  isTest: boolean;
+  allowParallel: boolean;
+  emulateTerminal: boolean;
+  stopCommand: string | null;
+  detected: boolean;
+  template: boolean;
+  projectRoot: string | null;
+}
+
+export interface RunConfigBridgeApi {
+  get: () => Promise<RunConfigFormSnapshot>;
+  patch: (patch: Record<string, unknown>) => Promise<RunConfigFormSnapshot>;
+  setErrors: (errors: Record<string, string> | null) => Promise<void>;
+  setHeight: (height: number) => Promise<void>;
+  onChange: (fn: (snap: RunConfigFormSnapshot) => void) => () => void;
 }
 
 export interface OpenIdeaApi {
@@ -10,6 +45,7 @@ export interface OpenIdeaApi {
   onMessage: (fn: (text: string) => void) => void;
   theme?: OpenIdeaTheme | null;
   onThemeChange?: (fn: (theme: OpenIdeaTheme) => void) => void;
+  runConfig?: RunConfigBridgeApi;
 }
 
 declare global {
@@ -261,4 +297,210 @@ export function formatAppUrl(cfg: SmartTomcatConfig): string {
   return cfg.sslEnabled
     ? `https://localhost:${cfg.sslPort}${suffix}`
     : `http://localhost:${cfg.httpPort}${suffix}`;
+}
+
+export function isRunConfigMode(): boolean {
+  if (typeof window === "undefined") return false;
+  if (window.openidea?.runConfig) return true;
+  try {
+    return new URLSearchParams(window.location.search).get("openidea") === "run-config";
+  } catch {
+    return false;
+  }
+}
+
+export function formatJdkOptionTag(
+  jdk: DetectedJdk,
+  labels: { project: string; module: string; auto: string; openIdea: string },
+): string {
+  if (jdk.source === "project-module") {
+    return jdk.isProjectDefault ? ` [${labels.module}]` : ` [${labels.module}]`;
+  }
+  if (jdk.source === "project-auto") {
+    return ` [${labels.auto}]`;
+  }
+  if (jdk.isProjectDefault) {
+    return ` [${labels.project}]`;
+  }
+  if (jdk.source.startsWith("openidea")) {
+    return ` [${labels.openIdea}]`;
+  }
+  return "";
+}
+
+function parseParamBool(raw: string | undefined, fallback: boolean): boolean {
+  if (raw == null || raw.trim() === "") return fallback;
+  const v = raw.trim().toLowerCase();
+  if (v === "true" || v === "1" || v === "yes") return true;
+  if (v === "false" || v === "0" || v === "no") return false;
+  return fallback;
+}
+
+function parseParamNum(raw: string | undefined, fallback: number): number {
+  if (raw == null || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+export function configFromRunConfigSnapshot(
+  snap: RunConfigFormSnapshot,
+  existingConfigs: SmartTomcatConfig[],
+  servers: TomcatServer[],
+  defaults: {
+    httpPort: number;
+    adminPort: number;
+    vmOptions: string;
+    openBrowser: boolean;
+    beforeLaunchBuild: BeforeLaunchBuild;
+  },
+  detectedWebapps: Array<{
+    deploymentDir: string;
+    modulePath: string;
+    suggestedContextPath: string;
+  }> = [],
+): SmartTomcatConfig {
+  const rawId = snap.id || "";
+  const stripped = rawId.startsWith("plugin:")
+    ? rawId.split(":").slice(2).join(":")
+    : rawId;
+  const matched = existingConfigs.find(
+    (c) => c.id === rawId || c.id === stripped || `cfg-${c.id}` === stripped,
+  );
+  const p = snap.params ?? {};
+  const defaultServerId = servers.find((s) => s.isDefault)?.id ?? servers[0]?.id ?? "";
+  const firstWebapp = detectedWebapps[0];
+
+  let extraClasspath: string[] = matched?.extraClasspath ?? [];
+  if (typeof p.extraClasspath === "string") {
+    const trimmed = p.extraClasspath.trim();
+    if (!trimmed) {
+      extraClasspath = [];
+    } else {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          extraClasspath = parsed.map((x) => String(x).trim()).filter(Boolean);
+        }
+      } catch {
+        extraClasspath = trimmed
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+    }
+  }
+
+  let envVars: Record<string, string> = matched?.envVars ? { ...matched.envVars } : {};
+  if (typeof p.envVars === "string") {
+    const trimmed = p.envVars.trim();
+    if (!trimmed) {
+      envVars = {};
+    } else {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          envVars = Object.fromEntries(
+            Object.entries(parsed).map(([k, v]) => [k, String(v ?? "")]),
+          );
+        }
+      } catch {
+        // Keep fallback envVars if invalid JSON
+      }
+    }
+  }
+  if (snap.env && Object.keys(snap.env).length > 0 && !p.envVars) {
+    envVars = { ...envVars, ...snap.env };
+  }
+
+  const rawBefore = p.beforeLaunchBuild ?? matched?.beforeLaunchBuild ?? defaults.beforeLaunchBuild;
+  const beforeLaunchBuild: BeforeLaunchBuild =
+    rawBefore === "none" ||
+    rawBefore === "maven-compile" ||
+    rawBefore === "gradle-classes" ||
+    rawBefore === "auto"
+      ? rawBefore
+      : "auto";
+
+  const pickedServerId = p.serverId ?? matched?.serverId ?? defaultServerId;
+  const validServerId = servers.some((s) => s.id === pickedServerId)
+    ? pickedServerId
+    : defaultServerId;
+
+  return {
+    id: matched?.id ?? (stripped || "tomcat-run"),
+    name: snap.name || matched?.name || "SmartTomcat",
+    projectRoot: snap.projectRoot ?? p.projectRoot ?? matched?.projectRoot ?? "",
+    serverId: validServerId,
+    catalinaBase: p.catalinaBase ?? matched?.catalinaBase ?? "",
+    deploymentDir:
+      p.deploymentDir ??
+      matched?.deploymentDir ??
+      firstWebapp?.deploymentDir ??
+      "src/main/webapp",
+    modulePath: p.modulePath ?? matched?.modulePath ?? firstWebapp?.modulePath ?? ".",
+    contextPath: normalizeContextPath(
+      p.contextPath ?? matched?.contextPath ?? firstWebapp?.suggestedContextPath ?? "/",
+    ),
+    httpPort: parseParamNum(p.httpPort, matched?.httpPort ?? defaults.httpPort),
+    adminPort: parseParamNum(p.adminPort, matched?.adminPort ?? defaults.adminPort),
+    ajpEnabled: parseParamBool(p.ajpEnabled, matched?.ajpEnabled ?? false),
+    ajpPort: parseParamNum(p.ajpPort, matched?.ajpPort ?? 8009),
+    sslEnabled: parseParamBool(p.sslEnabled, matched?.sslEnabled ?? false),
+    sslPort: parseParamNum(p.sslPort, matched?.sslPort ?? 8443),
+    sslKeystorePath: p.sslKeystorePath ?? matched?.sslKeystorePath ?? "",
+    sslKeystorePass: p.sslKeystorePass ?? matched?.sslKeystorePass ?? "",
+    uriEncoding: p.uriEncoding ?? matched?.uriEncoding ?? "UTF-8",
+    vmOptions: p.vmOptions ?? matched?.vmOptions ?? defaults.vmOptions,
+    envVars,
+    passParentEnvs: parseParamBool(p.passParentEnvs, matched?.passParentEnvs ?? true),
+    extraClasspath,
+    contextXmlPath: p.contextXmlPath ?? matched?.contextXmlPath ?? "",
+    reloadable: parseParamBool(p.reloadable, matched?.reloadable ?? true),
+    allowLinking: parseParamBool(p.allowLinking, matched?.allowLinking ?? false),
+    cachingAllowed: parseParamBool(p.cachingAllowed, matched?.cachingAllowed ?? true),
+    cacheMaxSize: parseParamNum(p.cacheMaxSize, matched?.cacheMaxSize ?? 102400),
+    openBrowser: parseParamBool(p.openBrowser, matched?.openBrowser ?? defaults.openBrowser),
+    deployTomcatApps: parseParamBool(p.deployTomcatApps, matched?.deployTomcatApps ?? false),
+    cleanWorkDir: parseParamBool(p.cleanWorkDir, matched?.cleanWorkDir ?? false),
+    includeProvided: parseParamBool(p.includeProvided, matched?.includeProvided ?? false),
+    preserveCustomConf: parseParamBool(p.preserveCustomConf, matched?.preserveCustomConf ?? false),
+    jreHome: p.jreHome ?? matched?.jreHome ?? "",
+    beforeLaunchBuild,
+  };
+}
+
+export function serializeConfigToParams(cfg: SmartTomcatConfig): Record<string, string> {
+  return {
+    projectRoot: cfg.projectRoot,
+    serverId: cfg.serverId,
+    catalinaBase: cfg.catalinaBase,
+    deploymentDir: cfg.deploymentDir,
+    modulePath: cfg.modulePath,
+    contextPath: normalizeContextPath(cfg.contextPath),
+    httpPort: String(cfg.httpPort),
+    adminPort: String(cfg.adminPort),
+    ajpEnabled: String(cfg.ajpEnabled),
+    ajpPort: String(cfg.ajpPort),
+    sslEnabled: String(cfg.sslEnabled),
+    sslPort: String(cfg.sslPort),
+    sslKeystorePath: cfg.sslKeystorePath,
+    sslKeystorePass: cfg.sslKeystorePass,
+    uriEncoding: cfg.uriEncoding,
+    vmOptions: cfg.vmOptions,
+    jreHome: cfg.jreHome,
+    beforeLaunchBuild: cfg.beforeLaunchBuild,
+    contextXmlPath: cfg.contextXmlPath,
+    reloadable: String(cfg.reloadable),
+    allowLinking: String(cfg.allowLinking),
+    cachingAllowed: String(cfg.cachingAllowed),
+    cacheMaxSize: String(cfg.cacheMaxSize),
+    openBrowser: String(cfg.openBrowser),
+    deployTomcatApps: String(cfg.deployTomcatApps),
+    cleanWorkDir: String(cfg.cleanWorkDir),
+    includeProvided: String(cfg.includeProvided),
+    preserveCustomConf: String(cfg.preserveCustomConf),
+    passParentEnvs: String(cfg.passParentEnvs),
+    extraClasspath: JSON.stringify(cfg.extraClasspath),
+    envVars: JSON.stringify(cfg.envVars),
+  };
 }

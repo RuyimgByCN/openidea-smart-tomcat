@@ -99,13 +99,14 @@ public final class SmartTomcatLauncher {
     private static void handleDetectJdks(Map<String, String> flags) {
         String projectRootRaw = flags.get("project-root");
         String dataDirRaw = flags.get("openidea-data-dir");
+        String modulePathRaw = flags.get("module-path");
         File projectRoot = (projectRootRaw != null && !projectRootRaw.trim().isEmpty())
                 ? new File(projectRootRaw.trim())
                 : null;
         File dataDir = (dataDirRaw != null && !dataDirRaw.trim().isEmpty())
                 ? new File(dataDirRaw.trim())
                 : null;
-        List<Map<String, Object>> jdks = ServerDetector.detectJdks(projectRoot, dataDir);
+        List<Map<String, Object>> jdks = ServerDetector.detectJdks(projectRoot, dataDir, modulePathRaw);
         System.out.println(JsonUtil.stringify(jdks));
     }
 
@@ -213,6 +214,23 @@ public final class SmartTomcatLauncher {
         }
 
         String jreHome = JsonUtil.str(spec, "jreHome", "").trim();
+        if (jreHome.isEmpty()) {
+            File projRootDir = !projectRoot.isEmpty() ? new File(projectRoot) : null;
+            String dataDirRaw = JsonUtil.str(spec, "openIdeaDataDir", "").trim();
+            File dataDirFile = !dataDirRaw.isEmpty() ? new File(dataDirRaw) : null;
+            Map<String, Object> projectJdk = ServerDetector.resolveEffectiveProjectJdk(projRootDir, dataDirFile, modulePath);
+            if (projectJdk != null) {
+                String detectedHome = JsonUtil.str(projectJdk, "home", "").trim();
+                if (!detectedHome.isEmpty()) {
+                    jreHome = detectedHome;
+                    System.out.println("[SmartTomcat] Using OpenIDEA Project JDK: "
+                            + JsonUtil.str(projectJdk, "name", detectedHome)
+                            + " (" + detectedHome + ")");
+                }
+            }
+        } else {
+            System.out.println("[SmartTomcat] Using Custom JRE: " + jreHome);
+        }
         Map<String, String> envVars = JsonUtil.stringMap(spec, "envVars");
         Map<String, String> childEnvOverrides = JsonUtil.stringMap(spec, "childEnvOverrides");
         boolean passParentEnvs = JsonUtil.bool(spec, "passParentEnvs", true);

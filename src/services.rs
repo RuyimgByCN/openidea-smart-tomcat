@@ -219,6 +219,7 @@ pub fn render_service_details(
                 preserve_custom_conf: cfg.preserve_custom_conf,
                 jre_home: cfg.jre_home.clone(),
                 before_launch_build: cfg.before_launch_build.as_str().to_owned(),
+                open_idea_data_dir: String::new(),
                 dependencies: vec![],
                 sibling_modules: vec![],
                 env_vars: cfg.env_vars.clone(),

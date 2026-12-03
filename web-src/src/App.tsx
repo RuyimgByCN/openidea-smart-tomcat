@@ -122,9 +122,12 @@ export function App() {
     if (next) applySnapshot(next);
   };
 
-  const handleRefreshJdks = async () => {
+  const handleRefreshJdks = async (modulePath?: string) => {
     const res = await runRpc(() =>
-      bridge.rpc<{ snapshot: UiSnapshot }>("detectJdks"),
+      bridge.rpc<{ snapshot: UiSnapshot }>(
+        "detectJdks",
+        modulePath ? { modulePath } : {},
+      ),
     );
     if (res?.snapshot) applySnapshot(res.snapshot);
   };

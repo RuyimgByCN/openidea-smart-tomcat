@@ -1,19 +1,20 @@
 id = "ruyimg.smart-tomcat"
 name = "SmartTomcat"
-version = "0.1.4"
+version = "0.2.0"
 description = "IntelliJ IDEA-style SmartTomcat plugin for OpenIDEA: zero-WAR-packaging local Tomcat runner with virtual classpath & resources mounting (Tomcat 7–11 & TomEE), isolated CATALINA_BASE, auto server detection & IDEA import, live Java Debug & HotSwap, Services tool window, console log highlighting, and WebView configuration panel."
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat"
 license = "Apache-2.0"
-change-notes = "0.1.4 — Keep native launch configurations on the approved java program so custom/OpenIDEA JDK configs remain eligible for native Run/Debug, probe custom JDKs via <home>/release metadata inside the launcher without assuming JDK 9+ on failed probes, plus v0.1.3 start/stop Connection refused fixes and OpenIDEA JDK selection."
+change-notes = "0.2.0 — Add native Run/Debug Configurations UI via contributes.runConfigTypes (API 1.20) with prepareCommand and DirectStop, and automatically detect & apply OpenIDEA Project/Module/Auto JDKs (.openidea/settings.toml, module overrides, Auto build/tool hints) when JDK / Custom JRE is left on Default."
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat.svg"
 icon-dark = "icons/tomcat_dark.svg"
-engines.openidea = "^1.14"
+engines.openidea = "^1.20"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:smart-tomcat",
   "on-view:smart-tomcat-services",
+  "on-view:tomcat-run",
   "on-command:*",
   "on-file:**/WEB-INF/web.xml",
   "on-file:**/pom.xml",
@@ -81,6 +82,34 @@ files = [
   ".project",
   ".classpath",
 ]
+
+[[contributes.runConfigTypes]]
+id = "tomcat-run"
+label = "SmartTomcat"
+description = "Run and debug local web applications on Apache Tomcat or TomEE without WAR packaging."
+group = "Servers"
+icon = "icons/tomcat.svg"
+iconDark = "icons/tomcat_dark.svg"
+web = "web/index.html"
+layout = "full"
+command = "java"
+debugAdapter = "java"
+ownsWorkingDirectory = true
+ownsEnvironment = true
+prepareCommand = "prepare-run-config"
+matchConfigPrefix = "cfg-"
+
+[contributes.runConfigTypes.defaults]
+httpPort = "8080"
+adminPort = "8005"
+contextPath = "/"
+uriEncoding = "UTF-8"
+vmOptions = "-Dfile.encoding=UTF-8"
+beforeLaunchBuild = "auto"
+reloadable = "true"
+cachingAllowed = "true"
+cacheMaxSize = "102400"
+passParentEnvs = "true"
 
 [[contributes.providers]]
 kinds = ["gutter-actions"]
@@ -176,6 +205,11 @@ category = "SmartTomcat"
 [[contributes.commands]]
 id = "create-config-here"
 title = "SmartTomcat: Create Configuration from Here"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "prepare-run-config"
+title = "SmartTomcat: Prepare Run Configuration"
 category = "SmartTomcat"
 
 # --- Menus ---

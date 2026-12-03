@@ -313,6 +313,7 @@ pub fn detect_servers(project: Option<&Project>) -> Result<Vec<ProbeResult>, Err
 
 pub fn detect_jdks(
     project_root: Option<&str>,
+    module_path: Option<&str>,
     project: Option<&Project>,
 ) -> Result<Vec<DetectedJdk>, Error> {
     let (plugin_dir, jar_path) = ensure_launcher_jar()?;
@@ -325,6 +326,9 @@ pub fn detect_jdks(
     if let Some(root) = project_root.map(str::trim).filter(|s| !s.is_empty()) {
         cmd = cmd.arg("--project-root").arg(root);
     }
+    if let Some(mod_path) = module_path.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd = cmd.arg("--module-path").arg(mod_path);
+    }
     if let Some(data_dir) = derive_openidea_data_dir(&plugin_dir) {
         cmd = cmd.arg("--openidea-data-dir").arg(&data_dir);
     }
@@ -335,6 +339,53 @@ pub fn detect_jdks(
     }
     serde_json::from_str::<Vec<DetectedJdk>>(out.stdout.trim())
         .map_err(|e| Error::Failed(format!("Invalid detect-jdks JSON: {e}")))
+}
+
+fn format_stop_arg(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@,+".contains(c))
+    {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+pub fn build_java_stop_command(
+    launcher_jar: &str,
+    admin_port: u16,
+    wait_port: Option<u16>,
+    catalina_base: &str,
+) -> String {
+    let mut parts = vec![
+        "java".to_owned(),
+        "-cp".to_owned(),
+        format_stop_arg(launcher_jar),
+        "io.openidea.smarttomcat.SmartTomcatLauncher".to_owned(),
+        "--action".to_owned(),
+        "stop".to_owned(),
+        "--admin-port".to_owned(),
+        admin_port.to_string(),
+    ];
+    if let Some(wp) = wait_port.filter(|&p| p > 0) {
+        parts.push("--wait-port".to_owned());
+        parts.push(wp.to_string());
+    }
+    if !catalina_base.trim().is_empty() {
+        parts.push("--catalina-base".to_owned());
+        parts.push(format_stop_arg(catalina_base.trim()));
+    }
+    parts.join(" ")
 }
 
 pub fn resolve_classpath(spec: &LaunchSpec, project: Option<&Project>) -> Result<ClasspathResult, Error> {
@@ -663,5 +714,16 @@ mod tests {
             Some("C:\\Users\\demo\\AppData\\Roaming\\ai.l0ng.openidea".to_owned())
         );
         assert_eq!(derive_openidea_data_dir("/tmp/other"), None);
+
+        let stop_cmd = build_java_stop_command(
+            "/Users/demo/Library/Application Support/ai.l0ng.openidea/plugins/.data/ruyimg.smart-tomcat/files/smart-tomcat-launcher-0.2.0.jar",
+            8005,
+            Some(8080),
+            "/Users/demo/Library/Application Support/ai.l0ng.openidea/plugins/.data/ruyimg.smart-tomcat/files/catalina-base/abc-demo",
+        );
+        assert!(stop_cmd.starts_with("java -cp \"/Users/demo/Library/Application Support/"));
+        assert!(stop_cmd.contains("--action stop --admin-port 8005 --wait-port 8080 --catalina-base \""));
+        assert!(!stop_cmd.contains(';'));
+        assert!(!stop_cmd.contains('|'));
     }
 }

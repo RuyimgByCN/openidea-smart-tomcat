@@ -42,6 +42,7 @@ const STORAGE_CONFIGS_KEY: &str = "smartTomcat.configs.v1";
 const STORAGE_CONSOLE_HIGHLIGHT_KEY: &str = "smartTomcat.consoleHighlightOverride";
 const STATUS_BAR_ID: &str = "smart-tomcat-status";
 const RUNNER_CONFIG_ID: &str = "smart-tomcat-runner";
+const JAVA_DEBUG_ADAPTER_ID: &str = "java-debug";
 
 #[derive(Default)]
 pub struct SmartTomcatPlugin {
@@ -1288,7 +1289,7 @@ impl SmartTomcatPlugin {
                 "command": "java",
                 "args": boot_args,
                 "env": safe_env,
-                "debugAdapter": "java",
+                "debugAdapter": JAVA_DEBUG_ADAPTER_ID,
                 "stopCommand": stop_command,
             })
             .to_string(),
@@ -2967,7 +2968,7 @@ mod tests {
                 "adminPort": "9005",
                 "jreHome": "/synthetic/jdk-17",
                 "vmOptions": "-Xmx768m",
-                "envVars": r#"{"SPRING_PROFILES_ACTIVE":"dev","PATH":"/custom/bin","LD_PRELOAD":"/tmp/x.so"}"#
+                "envVars": r#"{"SPRING_PROFILES_ACTIVE":"dev","PATH":"/custom/bin","LD_PRELOAD":"/tmp/x.so","JAVA_TOOL_OPTIONS":"-Xmx256m"}"#
             }
         });
 
@@ -2978,7 +2979,18 @@ mod tests {
         let patch: Value = serde_json::from_str(&reply).unwrap();
 
         assert_eq!(patch.get("command").and_then(Value::as_str), Some("java"));
-        assert_eq!(patch.get("debugAdapter").and_then(Value::as_str), Some("java"));
+        let adapter = patch
+            .get("debugAdapter")
+            .and_then(Value::as_str)
+            .expect("debugAdapter must be present");
+        assert_eq!(adapter, JAVA_DEBUG_ADAPTER_ID);
+        // OpenIDEA's host jdwpLaunch checks JVM_ADAPTERS = ["java-debug", "kotlin-debug-adapter"],
+        // not SDK language names such as "java".
+        assert!(matches!(adapter, "java-debug" | "kotlin-debug-adapter"));
+
+        let manifest = include_str!("../plugin.toml");
+        assert!(manifest.contains("debugAdapter = \"java-debug\""));
+        assert!(!manifest.contains("debugAdapter = \"java\"\n"));
 
         let args: Vec<&str> = patch
             .get("args")
@@ -3001,6 +3013,13 @@ mod tests {
                 .and_then(Value::as_str),
             Some("/custom/bin")
         );
+        assert_eq!(
+            spec_json
+                .get("childEnvOverrides")
+                .and_then(|v| v.get("JAVA_TOOL_OPTIONS"))
+                .and_then(Value::as_str),
+            Some("-Xmx256m")
+        );
 
         let env_obj = patch.get("env").and_then(Value::as_object).unwrap();
         assert_eq!(
@@ -3009,6 +3028,7 @@ mod tests {
         );
         assert!(!env_obj.contains_key("PATH"));
         assert!(!env_obj.contains_key("LD_PRELOAD"));
+        assert!(!env_obj.contains_key("JAVA_TOOL_OPTIONS"));
 
         let stop_cmd = patch.get("stopCommand").and_then(Value::as_str).unwrap();
         assert!(stop_cmd.starts_with("java -cp "));

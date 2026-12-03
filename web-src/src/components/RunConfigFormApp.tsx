@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   applyHostTheme,
   bridge,
+  buildRunConfigPatch,
   configFromRunConfigSnapshot,
-  serializeConfigToParams,
   validateConfigForm,
   type RunConfigFormSnapshot,
 } from "../bridge";
@@ -152,11 +152,7 @@ export function RunConfigFormApp() {
     setErrorBanner(err);
     const api = window.openidea?.runConfig;
     if (api) {
-      void api.patch({
-        command: "java",
-        debugAdapter: "java",
-        params: serializeConfigToParams(next),
-      });
+      void api.patch(buildRunConfigPatch(next));
     }
   };
 

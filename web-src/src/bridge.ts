@@ -504,3 +504,19 @@ export function serializeConfigToParams(cfg: SmartTomcatConfig): Record<string, 
     envVars: JSON.stringify(cfg.envVars),
   };
 }
+
+export const TOMCAT_DEBUG_ADAPTER_ID = "java-debug";
+
+export interface RunConfigFormPatch extends Record<string, unknown> {
+  command: string;
+  debugAdapter: string;
+  params: Record<string, string>;
+}
+
+export function buildRunConfigPatch(config: SmartTomcatConfig): RunConfigFormPatch {
+  return {
+    command: "java",
+    debugAdapter: TOMCAT_DEBUG_ADAPTER_ID,
+    params: serializeConfigToParams(config),
+  };
+}

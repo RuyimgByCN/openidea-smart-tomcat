@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  TOMCAT_DEBUG_ADAPTER_ID,
+  buildRunConfigPatch,
   configFromRunConfigSnapshot,
   serializeConfigToParams,
   type RunConfigFormSnapshot,
@@ -32,7 +34,7 @@ describe("runConfig snapshot param conversion", () => {
       cwd: null,
       env: {},
       params,
-      debugAdapter: "java",
+      debugAdapter: "java-debug",
       isTest: false,
       allowParallel: false,
       emulateTerminal: false,
@@ -58,5 +60,15 @@ describe("runConfig snapshot param conversion", () => {
     expect(parsed.jreHome).toBe(sample.jreHome);
     expect(parsed.extraClasspath).toEqual(["/libs/a.jar", "/libs/b.jar"]);
     expect(parsed.envVars).toEqual({ SPRING_PROFILES_ACTIVE: "prod", TZ: "UTC" });
+  });
+
+  it("builds RunConfig patch with OpenIDEA java-debug adapter ID", () => {
+    const sample = DEMO_SNAPSHOT.configs[0];
+    const patch = buildRunConfigPatch(sample);
+
+    expect(patch.command).toBe("java");
+    expect(patch.debugAdapter).toBe(TOMCAT_DEBUG_ADAPTER_ID);
+    expect(["java-debug", "kotlin-debug-adapter"]).toContain(patch.debugAdapter);
+    expect(patch.params).toEqual(serializeConfigToParams(sample));
   });
 });

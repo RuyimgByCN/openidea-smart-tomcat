@@ -21,6 +21,12 @@ export interface ConfigSectionsProps {
   serverHeaderActions?: ReactNode;
   onUpdate: (patch: Partial<SmartTomcatConfig>) => void;
   onBrowseDir: (title: string, initial: string, relative: boolean) => Promise<string | null>;
+  onBrowseFile?: (
+    title: string,
+    extensions: string[],
+    filterName: string,
+    relative: boolean,
+  ) => Promise<string | null>;
   onRefreshJdks: (modulePath?: string) => Promise<void>;
   onGoToServers?: () => void;
 }
@@ -37,6 +43,7 @@ export function ConfigSections({
   serverHeaderActions,
   onUpdate,
   onBrowseDir,
+  onBrowseFile,
   onRefreshJdks,
   onGoToServers,
 }: ConfigSectionsProps) {
@@ -285,13 +292,33 @@ export function ConfigSections({
               <>
                 <div className="field">
                   <label className="field-label">{t.fields.sslKeystorePath}</label>
-                  <input
-                    type="text"
-                    className="mono"
-                    value={draft.sslKeystorePath}
-                    placeholder={t.fields.sslKeystorePlaceholder}
-                    onChange={(e) => onUpdate({ sslKeystorePath: e.target.value })}
-                  />
+                  <div className="input-row">
+                    <input
+                      type="text"
+                      className="mono"
+                      value={draft.sslKeystorePath}
+                      placeholder={t.fields.sslKeystorePlaceholder}
+                      onChange={(e) => onUpdate({ sslKeystorePath: e.target.value })}
+                    />
+                    {onBrowseFile ? (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={busy}
+                        onClick={async () => {
+                          const picked = await onBrowseFile(
+                            t.fields.selectKeystoreFile,
+                            ["p12", "pfx", "jks", "keystore"],
+                            "Keystore",
+                            false,
+                          );
+                          if (picked) onUpdate({ sslKeystorePath: picked });
+                        }}
+                      >
+                        {t.browse}
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
                 <div className="field">
                   <label className="field-label">{t.fields.sslKeystorePass}</label>
@@ -515,13 +542,33 @@ export function ConfigSections({
 
             <div className="field">
               <label className="field-label">{t.fields.contextXmlPath}</label>
-              <input
-                type="text"
-                className="mono"
-                value={draft.contextXmlPath}
-                placeholder={t.fields.contextXmlPlaceholder}
-                onChange={(e) => onUpdate({ contextXmlPath: e.target.value })}
-              />
+              <div className="input-row">
+                <input
+                  type="text"
+                  className="mono"
+                  value={draft.contextXmlPath}
+                  placeholder={t.fields.contextXmlPlaceholder}
+                  onChange={(e) => onUpdate({ contextXmlPath: e.target.value })}
+                />
+                {onBrowseFile ? (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={busy}
+                    onClick={async () => {
+                      const picked = await onBrowseFile(
+                        t.fields.selectContextXml,
+                        ["xml"],
+                        "XML",
+                        true,
+                      );
+                      if (picked) onUpdate({ contextXmlPath: picked });
+                    }}
+                  >
+                    {t.browse}
+                  </button>
+                ) : null}
+              </div>
             </div>
 
             <div className="field">

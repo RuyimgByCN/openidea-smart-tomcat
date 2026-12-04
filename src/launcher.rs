@@ -3,7 +3,7 @@ use crate::model::{
     PreviewResult, ProbeResult, RunningSession, SmartTomcatConfig, TomcatServer, parse_vm_options,
     sanitize_config_id, stable_hash_hex,
 };
-use openidea_plugin::host::Command;
+use openidea_plugin::host::{Command, ProcessOptions};
 use openidea_plugin::{Error, Project, host};
 
 pub static LAUNCHER_JAR: &[u8] = include_bytes!("../launcher/smart-tomcat-launcher.jar");
@@ -311,11 +311,61 @@ pub fn detect_servers(project: Option<&Project>) -> Result<Vec<ProbeResult>, Err
         .map_err(|e| Error::Failed(format!("Invalid detect JSON: {e}")))
 }
 
+pub fn detect_ide_jdks(project: &Project) -> Vec<DetectedJdk> {
+    let Ok(sdks) = project.sdks(Some("jdk")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for sdk in sdks {
+        let home = sdk
+            .home
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or_else(|| sdk.path.clone());
+        if home.trim().is_empty() {
+            continue;
+        }
+        let version = sdk.version.unwrap_or_default();
+        let major_version = parse_sdk_major_version(&version).unwrap_or(0);
+        out.push(DetectedJdk {
+            name: sdk.name,
+            home,
+            version,
+            major_version,
+            vendor: sdk.source.clone(),
+            source: if sdk.active {
+                "project".to_owned()
+            } else {
+                format!("openidea-{}", sdk.source)
+            },
+            is_project_default: sdk.active,
+        });
+    }
+    out.sort_by_key(|d| !d.is_project_default);
+    out
+}
+
+fn parse_sdk_major_version(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = trimmed.strip_prefix("1.").unwrap_or(trimmed);
+    let digits: String = token.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
+}
+
+pub fn is_path_inside_project(path: &str, project_root: &str) -> bool {
+    let p = normalize_lexical_path(path);
+    let r = normalize_lexical_path(project_root);
+    !p.is_empty() && !r.is_empty() && (p == r || p.starts_with(&format!("{}/", r.trim_end_matches('/'))))
+}
+
 pub fn detect_jdks(
     project_root: Option<&str>,
     module_path: Option<&str>,
     project: Option<&Project>,
 ) -> Result<Vec<DetectedJdk>, Error> {
+    let mut combined = project.map(detect_ide_jdks).unwrap_or_default();
     let (plugin_dir, jar_path) = ensure_launcher_jar()?;
     let mut cmd = Command::new("java")
         .arg("-cp")
@@ -332,13 +382,38 @@ pub fn detect_jdks(
     if let Some(data_dir) = derive_openidea_data_dir(&plugin_dir) {
         cmd = cmd.arg("--openidea-data-dir").arg(&data_dir);
     }
-    let out = host::run_command(&cmd, project, None)?;
-    if out.status != Some(0) {
-        let msg = non_empty_error(&out.stderr, &out.stdout, "Failed to detect JDKs");
-        return Err(Error::Failed(msg));
+    match host::run_command(&cmd, project, None) {
+        Ok(out) if out.status == Some(0) => {
+            if let Ok(cli_jdks) = serde_json::from_str::<Vec<DetectedJdk>>(out.stdout.trim()) {
+                for jdk in cli_jdks {
+                    let norm_h = normalize_lexical_path(&jdk.home);
+                    if !combined
+                        .iter()
+                        .any(|existing| normalize_lexical_path(&existing.home) == norm_h)
+                    {
+                        combined.push(jdk);
+                    }
+                }
+            } else if combined.is_empty() {
+                return Err(Error::Failed("Invalid detect-jdks JSON".into()));
+            }
+            Ok(combined)
+        }
+        Ok(out) => {
+            if !combined.is_empty() {
+                return Ok(combined);
+            }
+            let msg = non_empty_error(&out.stderr, &out.stdout, "Failed to detect JDKs");
+            Err(Error::Failed(msg))
+        }
+        Err(e) => {
+            if !combined.is_empty() {
+                Ok(combined)
+            } else {
+                Err(e)
+            }
+        }
     }
-    serde_json::from_str::<Vec<DetectedJdk>>(out.stdout.trim())
-        .map_err(|e| Error::Failed(format!("Invalid detect-jdks JSON: {e}")))
 }
 
 fn format_stop_arg(raw: &str) -> String {
@@ -459,7 +534,15 @@ pub fn build_module(spec: &LaunchSpec, project: Option<&Project>) -> Result<Buil
         .arg("build")
         .arg("--spec")
         .arg(&spec_path);
-    let out = host::run_command(&cmd, project, None)?;
+    let out = host::run_captured(
+        &cmd,
+        project,
+        None,
+        Some(ProcessOptions {
+            max_output_bytes: Some(32 << 20),
+            buffer_bytes: None,
+        }),
+    )?;
     if out.status != Some(0) {
         let msg = non_empty_error(&out.stderr, &out.stdout, "Module build failed");
         return Err(Error::Failed(msg));
@@ -539,7 +622,15 @@ pub fn read_logs(
     if clear {
         cmd = cmd.arg("--clear").arg("true");
     }
-    let out = host::run_command(&cmd, project, None)?;
+    let out = host::run_captured(
+        &cmd,
+        project,
+        None,
+        Some(ProcessOptions {
+            max_output_bytes: Some(16 << 20),
+            buffer_bytes: None,
+        }),
+    )?;
     if out.status != Some(0) {
         let msg = non_empty_error(&out.stderr, &out.stdout, "Failed to read Tomcat logs");
         return Err(Error::Failed(msg));

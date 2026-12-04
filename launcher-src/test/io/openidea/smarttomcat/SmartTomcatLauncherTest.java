@@ -654,6 +654,13 @@ public final class SmartTomcatLauncherTest {
             assertEq(new File(jdk21Home, "bin/" + javaExeName).getAbsolutePath(), cmd21.get(0));
             assertTrue(cmd21.contains("--add-opens=java.base/java.lang=ALL-UNNAMED"));
 
+            Map<String, Object> debugSpec = new LinkedHashMap<String, Object>(spec);
+            debugSpec.put("debugChild", Boolean.TRUE);
+            List<String> debugCmd8 = SmartTomcatLauncher.buildChildTomcatCommand(debugSpec, prep, jdk8.getAbsolutePath());
+            assertTrue(debugCmd8.contains("-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=0"));
+            List<String> debugCmd21 = SmartTomcatLauncher.buildChildTomcatCommand(debugSpec, prep, jdk21Bundle.getAbsolutePath());
+            assertTrue(debugCmd21.contains("-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0"));
+
             File jdkNoReleaseFailingProbe = new File(tmp, "jdk-broken");
             new File(jdkNoReleaseFailingProbe, "bin").mkdirs();
             File brokenJava = new File(jdkNoReleaseFailingProbe, "bin/" + javaExeName);

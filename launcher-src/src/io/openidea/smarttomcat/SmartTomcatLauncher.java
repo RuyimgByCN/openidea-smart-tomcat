@@ -235,6 +235,7 @@ public final class SmartTomcatLauncher {
         Map<String, String> childEnvOverrides = JsonUtil.stringMap(spec, "childEnvOverrides");
         boolean passParentEnvs = JsonUtil.bool(spec, "passParentEnvs", true);
         boolean applyEnvInChild = JsonUtil.bool(spec, "applyEnvInChild", false);
+        boolean debugChild = JsonUtil.bool(spec, "debugChild", false);
 
         String currentJavaHome = canonicalOrRaw(System.getProperty("java.home", ""));
         String normalizedJreHome = jreHome;
@@ -258,6 +259,7 @@ public final class SmartTomcatLauncher {
         boolean jdwpActive = isJdwpActive();
 
         boolean needsChildProcess = customJre
+                || debugChild
                 || (!jdwpActive && (!passParentEnvs || !childEnvOverrides.isEmpty()
                         || (applyEnvInChild && !envVars.isEmpty())));
 
@@ -386,6 +388,11 @@ public final class SmartTomcatLauncher {
         List<String> cmd = new ArrayList<String>();
         cmd.add(javaBin);
         cmd.add("-XX:+IgnoreUnrecognizedVMOptions");
+        if (JsonUtil.bool(spec, "debugChild", false)) {
+            cmd.add(childIsJava9Plus
+                    ? "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0"
+                    : "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=0");
+        }
         if (childIsJava9Plus) {
             cmd.add("--add-opens=java.base/java.lang=ALL-UNNAMED");
             cmd.add("--add-opens=java.base/java.io=ALL-UNNAMED");

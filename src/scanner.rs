@@ -178,12 +178,69 @@ pub fn scan_project_webapps(project: &Project, auto_detect: bool) -> ProjectScan
         "none".to_owned()
     };
 
-    ProjectScan {
+    let mut scan = ProjectScan {
         project_root: root,
         project_name,
         webapps: webapps_by_deploy.into_values().collect(),
         module_paths: module_paths.into_iter().collect(),
         build_tool,
+    };
+    if auto_detect {
+        enrich_webapps_with_artifacts(project, &mut scan);
+    }
+    scan
+}
+
+/// Supplements scanned webapps with authoritative `build.artifacts` (API 1.21).
+pub fn enrich_webapps_with_artifacts(project: &Project, scan: &mut ProjectScan) {
+    use openidea_plugin::ArtifactKind;
+    let Ok(artifacts) = project.artifacts() else {
+        return;
+    };
+    for art in artifacts {
+        if !matches!(art.kind, ArtifactKind::War | ArtifactKind::WarExploded) {
+            continue;
+        }
+        let mod_rel = if art.module.trim().is_empty() {
+            ".".to_owned()
+        } else {
+            relative_path(&scan.project_root, &art.module)
+        };
+        let deploy_rel = if !art.output_directory.trim().is_empty() {
+            relative_path(&scan.project_root, &art.output_directory)
+        } else {
+            join_rel(&mod_rel, "src/main/webapp")
+        };
+        if !scan.module_paths.contains(&mod_rel) {
+            scan.module_paths.push(mod_rel.clone());
+        }
+        if scan
+            .webapps
+            .iter()
+            .any(|w| w.deployment_dir == deploy_rel || w.module_path == mod_rel)
+        {
+            continue;
+        }
+        let mod_name = if !art.name.trim().is_empty() {
+            art.name.clone()
+        } else if mod_rel == "." {
+            scan.project_name.clone()
+        } else {
+            basename(&mod_rel).to_owned()
+        };
+        scan.webapps.push(DetectedWebapp {
+            module_path: mod_rel,
+            module_name: mod_name.clone(),
+            module_key: String::new(),
+            deployment_dir: deploy_rel,
+            suggested_context_path: format!("/{mod_name}"),
+            build_tool: art.tool,
+            has_web_xml: false,
+            packaging: match art.kind {
+                ArtifactKind::WarExploded => "war-exploded".to_owned(),
+                _ => "war".to_owned(),
+            },
+        });
     }
 }
 

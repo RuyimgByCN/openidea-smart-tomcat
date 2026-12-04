@@ -166,6 +166,7 @@ mod tests {
             env_vars: BTreeMap::new(),
             pass_parent_envs: true,
             apply_env_in_child: false,
+            debug_child: false,
             open_browser: false,
             app_url: String::new(),
             child_env_overrides: BTreeMap::new(),

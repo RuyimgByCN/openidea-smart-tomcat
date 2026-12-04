@@ -236,6 +236,27 @@ export function App() {
     return res?.path ?? null;
   };
 
+  const handleBrowseFile = async (
+    title: string,
+    extensions: string[],
+    filterName: string,
+    relative: boolean,
+  ): Promise<string | null> => {
+    const res = await runRpc(() =>
+      bridge.rpc<{ path: string | null }>("browseFile", {
+        title,
+        extensions,
+        filterName,
+        relative,
+      }),
+    );
+    return res?.path ?? null;
+  };
+
+  const handleOpenInRunConfigs = async (configId: string) => {
+    await runRpc(() => bridge.rpc("openInRunConfigs", { configId }));
+  };
+
   const handleDetectServers = async () => {
     const next = await runRpc(() => bridge.rpc<UiSnapshot>("detectServers"));
     if (next) applySnapshot(next);
@@ -408,6 +429,8 @@ export function App() {
                 onBuildModule={handleBuildModule}
                 onOpenBrowser={handleOpenBrowser}
                 onBrowseDir={handleBrowseDir}
+                onBrowseFile={handleBrowseFile}
+                onOpenInRunConfigs={handleOpenInRunConfigs}
                 onRefreshJdks={handleRefreshJdks}
                 onGoToServers={() => setTab("servers")}
               />

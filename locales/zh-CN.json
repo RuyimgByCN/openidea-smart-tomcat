@@ -22,6 +22,8 @@
   "SmartTomcat: Debug Webapp Here": "SmartTomcat：在此调试 Web 应用",
   "SmartTomcat: Create Configuration from Here": "SmartTomcat：从当前位置创建配置",
   "SmartTomcat: Prepare Run Configuration": "SmartTomcat：准备运行配置",
+  "SmartTomcat: Open Settings": "SmartTomcat：打开设置",
+  "SmartTomcat: Edit in Run/Debug Configurations...": "SmartTomcat：在运行/调试配置中编辑...",
   "Run and debug local web applications on Apache Tomcat or TomEE without WAR packaging.": "在本地 Apache Tomcat 或 TomEE 上运行和调试 Web 应用，无需打包 WAR。",
   "Servers": "服务器",
   "Display language": "显示语言",

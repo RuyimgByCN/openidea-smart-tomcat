@@ -181,6 +181,29 @@ export function RunConfigFormApp() {
     }
   };
 
+  const handleBrowseFile = async (
+    title: string,
+    extensions: string[],
+    filterName: string,
+    relative: boolean,
+  ): Promise<string | null> => {
+    setBusy(true);
+    try {
+      const res = await bridge.rpc<{ path: string | null }>("browseFile", {
+        title,
+        extensions,
+        filterName,
+        relative,
+      });
+      return res?.path ?? null;
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRefreshJdks = async (modulePath?: string) => {
     setBusy(true);
     try {
@@ -285,6 +308,7 @@ export function RunConfigFormApp() {
         }
         onUpdate={handleUpdate}
         onBrowseDir={handleBrowseDir}
+        onBrowseFile={handleBrowseFile}
         onRefreshJdks={handleRefreshJdks}
       />
     </div>

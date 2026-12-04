@@ -1,15 +1,17 @@
 id = "ruyimg.smart-tomcat"
 name = "SmartTomcat"
-version = "0.2.1"
-description = "IntelliJ IDEA-style SmartTomcat plugin for OpenIDEA: zero-WAR-packaging local Tomcat runner with virtual classpath & resources mounting (Tomcat 7–11 & TomEE), isolated CATALINA_BASE, auto server detection & IDEA import, live Java Debug & HotSwap, Services tool window, console log highlighting, and WebView configuration panel."
+version = "0.3.0"
+description = "IntelliJ IDEA-style SmartTomcat plugin for OpenIDEA: zero-WAR-packaging local Tomcat runner with virtual classpath & resources mounting, native Run/Debug Configurations, IDE SDK/artifact discovery, live Java Debug & HotSwap, Services tool window, console log tabs, and Run Anything."
+description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat"
 license = "Apache-2.0"
-change-notes = "0.2.1 — Add native Run/Debug Configurations UI via contributes.runConfigTypes (API 1.20) with java-debug JDWP adapter, prepareCommand, and DirectStop, and automatically detect & apply OpenIDEA Project/Module/Auto JDKs (.openidea/settings.toml, module overrides, Auto build/tool hints) when JDK / Custom JRE is left on Default."
+change-notes = "0.3.0 — API 1.21 upgrade: IDE SDK & artifact discovery (build.sdks / build.artifacts), custom-JRE & isolated-env JDWP attach (javaDebug), bidirectional run lifecycle (run-started / run-exited / run.stop), native configuration upsert, console log tabs & toolbar, Run Anything (tomcat), and native file picker."
+change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat.svg"
 icon-dark = "icons/tomcat_dark.svg"
-engines.openidea = "^1.20"
+engines.openidea = "^1.21"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:smart-tomcat",
@@ -20,8 +22,10 @@ activation = [
   "on-file:**/pom.xml",
   "on-file:**/build.gradle",
   "on-file:**/build.gradle.kts",
+  "on-event:run-started",
   "on-event:run-exited",
   "on-event:settings-changed",
+  "on-event:project-closed",
   "on-startup-finished",
 ]
 
@@ -40,6 +44,17 @@ optional = [
   "net:localhost",
 ]
 
+[capabilities.reasons]
+"project.read" = "Scans project webapps (WEB-INF/web.xml, Maven/Gradle modules) and reads configuration files to mount Tomcat virtual web resources."
+"storage" = "Persists saved Tomcat server definitions, SmartTomcat run configurations, and console preferences across sessions."
+"events" = "Subscribes to run lifecycle, file changes, project close, and settings changes to keep status bar and Services state synchronized."
+"process:java" = "Probes Tomcat installations, runs Maven/Gradle pre-launch builds, and launches/stops local Apache Tomcat and TomEE JVMs."
+"build.read" = "Reads OpenIDEA's installed JDKs, Maven/Gradle dependencies, and Project Structure artifacts for classpath mounting and JDK selection."
+"clipboard" = "Copies generated server.xml, context.xml, resolved classpaths, or application URLs when requested."
+"editor.read" = "Shows quick Run/Debug Tomcat gutter actions on web.xml and Java/Kotlin servlet files."
+"net:127.0.0.1" = "Checks local Tomcat HTTP/Admin/SSL ports and opens localhost application URLs."
+"net:localhost" = "Checks local Tomcat server readiness and opens localhost application URLs."
+
 [[contributes.views]]
 id = "smart-tomcat"
 title = "SmartTomcat"
@@ -57,7 +72,8 @@ location = "services"
 
 [[contributes.statusBar]]
 id = "smart-tomcat-status"
-text = "SmartTomcat"
+icon = "icons/tomcat.svg"
+iconDark = "icons/tomcat_dark.svg"
 tooltip = "SmartTomcat Servers & Configurations"
 command = "open"
 align = "right"
@@ -96,8 +112,13 @@ command = "java"
 debugAdapter = "java-debug"
 ownsWorkingDirectory = true
 ownsEnvironment = true
+ownsBeforeLaunch = true
 prepareCommand = "prepare-run-config"
 matchConfigPrefix = "cfg-"
+
+[[contributes.runAnything]]
+prefix = "tomcat"
+title = "SmartTomcat"
 
 [contributes.runConfigTypes.defaults]
 httpPort = "8080"
@@ -212,6 +233,16 @@ id = "prepare-run-config"
 title = "SmartTomcat: Prepare Run Configuration"
 category = "SmartTomcat"
 
+[[contributes.commands]]
+id = "open-settings"
+title = "SmartTomcat: Open Settings"
+category = "SmartTomcat"
+
+[[contributes.commands]]
+id = "open-in-edit-configs"
+title = "SmartTomcat: Edit in Run/Debug Configurations..."
+category = "SmartTomcat"
+
 # --- Menus ---
 
 [[contributes.menus]]
@@ -320,6 +351,21 @@ command = "refresh"
 menu = "viewItem.context"
 view = "smart-tomcat-services"
 command = "open"
+
+[[contributes.menus]]
+menu = "runConsole.toolbar"
+command = "open-browser"
+when = "runConfigKind == plugin:ruyimg.smart-tomcat:tomcat-run || runConfigId == plugin:ruyimg.smart-tomcat:smart-tomcat-runner"
+
+[[contributes.menus]]
+menu = "runConsole.toolbar"
+command = "clean-cache"
+when = "runConfigKind == plugin:ruyimg.smart-tomcat:tomcat-run || runConfigId == plugin:ruyimg.smart-tomcat:smart-tomcat-runner"
+
+[[contributes.menus]]
+menu = "runConsole.toolbar"
+command = "toggle-console-highlight"
+when = "runConfigKind == plugin:ruyimg.smart-tomcat:tomcat-run || runConfigId == plugin:ruyimg.smart-tomcat:smart-tomcat-runner"
 
 # --- Keymaps ---
 

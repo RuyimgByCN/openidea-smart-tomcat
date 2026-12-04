@@ -216,6 +216,8 @@ pub struct LaunchSpec {
     #[serde(default)]
     pub apply_env_in_child: bool,
     #[serde(default)]
+    pub debug_child: bool,
+    #[serde(default)]
     pub open_browser: bool,
     #[serde(default)]
     pub app_url: String,

@@ -1,11 +1,11 @@
 id = "ruyimg.smart-tomcat"
 name = "SmartTomcat"
-version = "0.2.2"
+version = "0.2.3"
 description = "IntelliJ IDEA-style SmartTomcat plugin for OpenIDEA: zero-WAR-packaging local Tomcat runner with virtual classpath & resources mounting (Tomcat 7–11 & TomEE), isolated CATALINA_BASE, auto server detection & IDEA import, live Java Debug & HotSwap, Services tool window, console log highlighting, and WebView configuration panel."
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat"
 license = "Apache-2.0"
-change-notes = "0.2.2 — OpenIDEA API 1.20 release: native OpenIDEA Islands Light/Dark UI alignment, upstream SmartTomcat v4.8.0 parity (.smarttomcat/<module>/conf/, META-INF/context_local.xml, session-preserving work cleanup, extra JVM -cp, StartupUrlTracker, TomcatInfo/envOptions import, defaultAllowLinking/defaultCacheMaxSize/disableRunConfigurationProducer), and full-stack Rust/Java/Frontend performance optimizations."
+change-notes = "0.2.3 — Security fix: refuse following directory symlinks and enforce CATALINA_BASE boundary checks during work/temp/logs cleanup (plus native UI alignment, upstream SmartTomcat parity, and performance optimizations from 0.2.2)."
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat.svg"
 icon-dark = "icons/tomcat_dark.svg"

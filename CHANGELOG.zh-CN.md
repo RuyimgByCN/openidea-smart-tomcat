@@ -1,3 +1,6 @@
+## 0.2.3
+- 修复 `work`/`temp`/`logs` 清理逻辑（含祖先目录为符号链接的场景），禁止跟随符号链接并严格校验 `CATALINA_BASE` 真实路径边界，防止误删隔离目录外部文件。
+
 ## 0.2.2
 - 兼容 OpenIDEA Plugin API 1.20（对应正式版 `v0.1.57`）。
 - 统一运行/调试配置表单与 WebView 面板的原生 OpenIDEA Islands 亮/暗色 UI 风格。

@@ -8,8 +8,34 @@ import {
   type RunConfigFormSnapshot,
 } from "../bridge";
 import { detectUiLocale, getMessages } from "../i18n";
-import { DEMO_SNAPSHOT, type SmartTomcatConfig, type UiSnapshot } from "../types";
+import { EMPTY_SNAPSHOT, type SmartTomcatConfig, type UiSnapshot } from "../types";
 import { ConfigSections } from "./ConfigSections";
+
+const IMMEDIATE_PATCH_KEYS: ReadonlySet<keyof SmartTomcatConfig> = new Set([
+  "serverId",
+  "beforeLaunchBuild",
+  "reloadable",
+  "allowLinking",
+  "cachingAllowed",
+  "openBrowser",
+  "deployTomcatApps",
+  "cleanWorkDir",
+  "includeProvided",
+  "preserveCustomConf",
+  "passParentEnvs",
+  "ajpEnabled",
+  "sslEnabled",
+  "jreHome",
+]);
+
+export function shouldFlushPatchImmediately(patch: Partial<SmartTomcatConfig>): boolean {
+  for (const key of Object.keys(patch) as (keyof SmartTomcatConfig)[]) {
+    if (IMMEDIATE_PATCH_KEYS.has(key)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function deriveDraftFromSources(
   pluginSnap: UiSnapshot,
@@ -62,16 +88,18 @@ function deriveDraftFromSources(
 }
 
 export function RunConfigFormApp() {
-  const [pluginSnap, setPluginSnap] = useState<UiSnapshot>(DEMO_SNAPSHOT);
+  const [pluginSnap, setPluginSnap] = useState<UiSnapshot>(EMPTY_SNAPSHOT);
   const [runSnap, setRunSnap] = useState<RunConfigFormSnapshot | null>(null);
   const [draft, setDraft] = useState<SmartTomcatConfig>(() =>
-    deriveDraftFromSources(DEMO_SNAPSHOT, null),
+    deriveDraftFromSources(EMPTY_SNAPSHOT, null),
   );
   const [locale, setLocale] = useState(() => detectUiLocale());
   const [busy, setBusy] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const pluginSnapRef = useRef(pluginSnap);
   const runSnapRef = useRef(runSnap);
+  const pendingPatchRef = useRef<SmartTomcatConfig | null>(null);
+  const patchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   pluginSnapRef.current = pluginSnap;
   runSnapRef.current = runSnap;
 
@@ -87,6 +115,30 @@ export function RunConfigFormApp() {
       return err;
     },
     [],
+  );
+
+  const flushHostSync = useCallback(
+    (explicit?: SmartTomcatConfig) => {
+      if (patchTimerRef.current !== null) {
+        clearTimeout(patchTimerRef.current);
+        patchTimerRef.current = null;
+      }
+      const target = explicit ?? pendingPatchRef.current;
+      pendingPatchRef.current = null;
+      if (!target) {
+        return;
+      }
+      syncErrorsToHost(
+        target,
+        pluginSnapRef.current.servers,
+        runSnapRef.current?.template ?? false,
+      );
+      const api = window.openidea?.runConfig;
+      if (api) {
+        void api.patch(buildRunConfigPatch(target));
+      }
+    },
+    [syncErrorsToHost],
   );
 
   useEffect(() => {
@@ -113,6 +165,13 @@ export function RunConfigFormApp() {
 
     const offRunChange =
       hostApi?.runConfig?.onChange?.((nextRun) => {
+        if (nextRun.id !== runSnapRef.current?.id) {
+          if (patchTimerRef.current !== null) {
+            clearTimeout(patchTimerRef.current);
+            patchTimerRef.current = null;
+          }
+          pendingPatchRef.current = null;
+        }
         runSnapRef.current = nextRun;
         setRunSnap(nextRun);
         const merged = deriveDraftFromSources(pluginSnapRef.current, nextRun);
@@ -140,24 +199,45 @@ export function RunConfigFormApp() {
         setErrorBanner(err instanceof Error ? err.message : String(err));
       });
 
+    const onVisibility = () => {
+      if (document.hidden) {
+        flushHostSync();
+      }
+    };
+    const onBeforeUnload = () => {
+      flushHostSync();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("beforeunload", onBeforeUnload);
+
     return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      flushHostSync();
       offPush();
       offRunChange();
     };
-  }, [syncErrorsToHost]);
+  }, [flushHostSync, syncErrorsToHost]);
 
-  const commitDraft = (next: SmartTomcatConfig) => {
+  const commitDraft = (next: SmartTomcatConfig, immediate = false) => {
     setDraft(next);
-    const err = syncErrorsToHost(next, pluginSnap.servers, runSnap?.template ?? false);
+    const err = validateConfigForm(next, pluginSnapRef.current.servers);
     setErrorBanner(err);
-    const api = window.openidea?.runConfig;
-    if (api) {
-      void api.patch(buildRunConfigPatch(next));
+    if (immediate) {
+      flushHostSync(next);
+      return;
     }
+    pendingPatchRef.current = next;
+    if (patchTimerRef.current !== null) {
+      clearTimeout(patchTimerRef.current);
+    }
+    patchTimerRef.current = setTimeout(() => {
+      flushHostSync();
+    }, 100);
   };
 
   const handleUpdate = (patch: Partial<SmartTomcatConfig>) => {
-    commitDraft({ ...draft, ...patch });
+    commitDraft({ ...draft, ...patch }, shouldFlushPatchImmediately(patch));
   };
 
   const handleBrowseDir = async (
@@ -232,7 +312,7 @@ export function RunConfigFormApp() {
           nextSnap.servers[0]?.id ??
           "";
         if (preferred !== draft.serverId) {
-          commitDraft({ ...draft, serverId: preferred });
+          commitDraft({ ...draft, serverId: preferred }, true);
         }
       }
     } catch (err: unknown) {
@@ -249,7 +329,7 @@ export function RunConfigFormApp() {
       if (res?.snapshot) {
         setPluginSnap(res.snapshot);
         if (res.server?.id) {
-          commitDraft({ ...draft, serverId: res.server.id });
+          commitDraft({ ...draft, serverId: res.server.id }, true);
         }
       }
     } catch (err: unknown) {
@@ -264,7 +344,7 @@ export function RunConfigFormApp() {
   const validationError = errorBanner ?? validateConfigForm(draft, pluginSnap.servers);
 
   return (
-    <div className="run-config-form-shell">
+    <div className="run-config-form-shell" onBlurCapture={() => flushHostSync()}>
       {pluginSnap.servers.length === 0 ? (
         <div className="banner info">
           <span>{t.fields.runConfigNoServersHint}</span>
@@ -285,12 +365,13 @@ export function RunConfigFormApp() {
         detectedWebapps={pluginSnap.detectedWebapps}
         modulePaths={pluginSnap.modulePaths}
         busy={busy}
+        variant="native"
         hideNameField
         serverHeaderActions={
           <>
             <button
               type="button"
-              className="link-btn"
+              className="btn sm"
               disabled={busy}
               onClick={() => void handleDetectServers()}
             >
@@ -298,7 +379,7 @@ export function RunConfigFormApp() {
             </button>
             <button
               type="button"
-              className="link-btn"
+              className="btn sm"
               disabled={busy}
               onClick={() => void handleAddServer()}
             >

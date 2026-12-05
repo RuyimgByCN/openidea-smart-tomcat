@@ -1,3 +1,8 @@
+## 0.3.1
+- 统一运行/调试配置表单与 WebView 面板的原生 OpenIDEA Islands 亮/暗色 UI 风格。
+- 对齐上游 SmartTomcat v4.8.0 特性：`.smarttomcat/<module>/conf/` 持久化配置、`META-INF/context_local.xml` 优先、`work/` 保留 Session 的 `.ser` 清理、Extra JVM `-cp`、`StartupUrlTracker`、上游 `<TomcatInfo>`/`<envOptions>` 导入、5 类日志文件分类及 `defaultAllowLinking` / `defaultCacheMaxSize` / `disableRunConfigurationProducer` 设置。
+- 全栈性能优化：纯 Rust 日志尾读与 IDE JDK 快路径、懒失效 JDK 检测、按活跃视图精准下发轻量化快照、Spec/XML 去重写盘、安全环境变量单 JVM 直传、`RandomAccessFile` 反向分块尾读、增量目录拷贝，以及前端懒加载拆包与 100ms 防抖 IPC。
+
 ## 0.3.0
 - 升级至 OpenIDEA Plugin API 1.21（`engines.openidea = "^1.21"`）。
 - 接入 `build.sdks` 与 `build.artifacts`（API 1.21），直接获取 IDE 项目 JDK 与 Project Structure / 构建模型 WAR 制品。

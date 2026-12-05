@@ -338,6 +338,7 @@ pub struct ImportedIdeaConfig {
     pub name: String,
     pub server_hint: String,
     pub deployment_dir: String,
+    pub module_hint: String,
     pub context_path: String,
     pub catalina_base: String,
     pub http_port: Option<u16>,

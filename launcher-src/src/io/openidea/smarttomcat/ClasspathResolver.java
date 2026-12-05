@@ -7,6 +7,9 @@ import org.xml.sax.InputSource;
 import javax.xml.parsers.DocumentBuilder;
 import java.io.File;
 import java.io.StringReader;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -259,16 +262,16 @@ public final class ClasspathResolver {
         if (gradleCache != null) {
             File versionDir = new File(new File(new File(gradleCache, group), artifact), version);
             if (versionDir.isDirectory()) {
-                File[] hashes = versionDir.listFiles();
-                if (hashes != null) {
-                    for (File hashDir : hashes) {
-                        if (hashDir.isDirectory()) {
-                            File candidate = new File(hashDir, jarName);
+                try (DirectoryStream<Path> stream = Files.newDirectoryStream(versionDir.toPath())) {
+                    for (Path hashPath : stream) {
+                        if (Files.isDirectory(hashPath)) {
+                            File candidate = new File(hashPath.toFile(), jarName);
                             if (candidate.isFile()) {
                                 return candidate;
                             }
                         }
                     }
+                } catch (Exception ignored) {
                 }
             }
         }

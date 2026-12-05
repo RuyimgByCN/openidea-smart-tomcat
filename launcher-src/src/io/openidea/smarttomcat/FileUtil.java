@@ -9,7 +9,9 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -87,6 +89,21 @@ public final class FileUtil {
         }
     }
 
+    public static boolean writeTextIfChanged(File file, String content) throws IOException {
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+        if (file.isFile() && file.length() == bytes.length && Arrays.equals(readAllBytes(file), bytes)) {
+            return false;
+        }
+        File parent = file.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            throw new IOException("Failed to create directory: " + parent);
+        }
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(bytes);
+        }
+        return true;
+    }
+
     public static void copyDirectory(File src, File dst) throws IOException {
         if (src == null || !src.isDirectory()) {
             return;
@@ -99,6 +116,10 @@ public final class FileUtil {
         if (isSamePath(src, dst) || realDst.startsWith(realSrc)) {
             throw new IOException("Refusing to copy directory into itself or an alias: " + src + " -> " + dst);
         }
+        copyDirectoryInternal(src, dst);
+    }
+
+    private static void copyDirectoryInternal(File src, File dst) throws IOException {
         if (!dst.exists() && !dst.mkdirs()) {
             throw new IOException("Failed to create directory: " + dst);
         }
@@ -109,9 +130,9 @@ public final class FileUtil {
         for (File child : children) {
             File target = new File(dst, child.getName());
             if (child.isDirectory()) {
-                copyDirectory(child, target);
+                copyDirectoryInternal(child, target);
             } else if (child.isFile()) {
-                copyFile(child, target);
+                copyFileInternal(child, target);
             }
         }
     }
@@ -126,18 +147,27 @@ public final class FileUtil {
         if (isSamePath(src, dst)) {
             throw new IOException("Refusing to copy file onto itself or an alias: " + src + " -> " + dst);
         }
+        copyFileInternal(src, dst);
+    }
+
+    private static void copyFileInternal(File src, File dst) throws IOException {
+        long srcLen = src.length();
+        long srcMtime = src.lastModified();
+        if (dst.isFile() && dst.length() == srcLen && dst.lastModified() == srcMtime) {
+            return;
+        }
         File parent = dst.getParentFile();
         if (parent != null && !parent.exists() && !parent.mkdirs()) {
             throw new IOException("Failed to create directory: " + parent);
         }
-        try (FileInputStream in = new FileInputStream(src);
-             FileOutputStream out = new FileOutputStream(dst)) {
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) >= 0) {
-                if (n > 0) {
-                    out.write(buf, 0, n);
-                }
+        Path srcPath = src.toPath();
+        Path dstPath = dst.toPath();
+        try {
+            Files.copy(srcPath, dstPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+        } catch (IOException ignored) {
+            Files.copy(srcPath, dstPath, StandardCopyOption.REPLACE_EXISTING);
+            if (srcMtime > 0L) {
+                dst.setLastModified(srcMtime);
             }
         }
     }

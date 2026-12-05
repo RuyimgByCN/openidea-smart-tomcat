@@ -1,5 +1,4 @@
 import {
-  DEMO_SNAPSHOT,
   type BeforeLaunchBuild,
   type DetectedJdk,
   type InitPayload,
@@ -144,12 +143,12 @@ export class BridgeClient {
 
   requestInit(timeoutMs = 5000): Promise<InitPayload> {
     if (!this.hasHost) {
-      return Promise.resolve({
+      return import("./demoSnapshot").then(({ DEMO_SNAPSHOT }) => ({
         op: "init",
         locale: "en",
         pending: null,
         snapshot: DEMO_SNAPSHOT,
-      });
+      }));
     }
     return new Promise<InitPayload>((resolve, reject) => {
       let settled = false;
@@ -352,6 +351,8 @@ export function configFromRunConfigSnapshot(
     vmOptions: string;
     openBrowser: boolean;
     beforeLaunchBuild: BeforeLaunchBuild;
+    allowLinking?: boolean;
+    cacheMaxSize?: number;
   },
   detectedWebapps: Array<{
     deploymentDir: string;
@@ -456,9 +457,15 @@ export function configFromRunConfigSnapshot(
     extraClasspath,
     contextXmlPath: p.contextXmlPath ?? matched?.contextXmlPath ?? "",
     reloadable: parseParamBool(p.reloadable, matched?.reloadable ?? true),
-    allowLinking: parseParamBool(p.allowLinking, matched?.allowLinking ?? false),
+    allowLinking: parseParamBool(
+      p.allowLinking,
+      matched?.allowLinking ?? defaults.allowLinking ?? false,
+    ),
     cachingAllowed: parseParamBool(p.cachingAllowed, matched?.cachingAllowed ?? true),
-    cacheMaxSize: parseParamNum(p.cacheMaxSize, matched?.cacheMaxSize ?? 102400),
+    cacheMaxSize: parseParamNum(
+      p.cacheMaxSize,
+      matched?.cacheMaxSize ?? defaults.cacheMaxSize ?? 102400,
+    ),
     openBrowser: parseParamBool(p.openBrowser, matched?.openBrowser ?? defaults.openBrowser),
     deployTomcatApps: parseParamBool(p.deployTomcatApps, matched?.deployTomcatApps ?? false),
     cleanWorkDir: parseParamBool(p.cleanWorkDir, matched?.cleanWorkDir ?? false),
@@ -519,4 +526,90 @@ export function buildRunConfigPatch(config: SmartTomcatConfig): RunConfigFormPat
     debugAdapter: TOMCAT_DEBUG_ADAPTER_ID,
     params: serializeConfigToParams(config),
   };
+}
+
+function normalizeRelPosix(raw: string): string {
+  const unified = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  return unified.startsWith("./") ? unified.slice(2) : unified;
+}
+
+export function inferModulePathForDeploymentDir(
+  deploymentDir: string,
+  detectedWebapps: Array<{ deploymentDir: string; modulePath: string }>,
+  modulePaths: string[],
+): string | null {
+  const target = normalizeRelPosix(deploymentDir);
+  if (!target) return null;
+
+  const exactWebapp = detectedWebapps.find((w) => normalizeRelPosix(w.deploymentDir) === target);
+  if (exactWebapp) {
+    return exactWebapp.modulePath;
+  }
+
+  let bestMod: string | null = null;
+  let bestLen = -1;
+  for (const mod of modulePaths) {
+    const cleanMod = normalizeRelPosix(mod);
+    if (!cleanMod || cleanMod === ".") {
+      if (bestLen < 0) {
+        bestMod = ".";
+        bestLen = 0;
+      }
+      continue;
+    }
+    if (target === cleanMod || target.startsWith(`${cleanMod}/`)) {
+      if (cleanMod.length > bestLen) {
+        bestMod = mod;
+        bestLen = cleanMod.length;
+      }
+    }
+  }
+  return bestMod;
+}
+
+export function parseExtraClasspathText(raw: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const line of raw.split(/\r?\n/)) {
+    for (const semiPart of line.split(";")) {
+      const part = semiPart.trim();
+      if (!part) continue;
+      // Split on ':' except Windows drive-letter prefixes like C:\ or D:/
+      let cur = "";
+      for (let i = 0; i < part.length; i++) {
+        const ch = part[i];
+        if (ch === ":") {
+          const isDrive =
+            cur.length === 1 &&
+            /[a-zA-Z]/.test(cur) &&
+            (part[i + 1] === "\\" || part[i + 1] === "/");
+          if (isDrive) {
+            cur += ch;
+          } else {
+            const candidate = cur.trim();
+            if (candidate && !seen.has(candidate)) {
+              seen.add(candidate);
+              out.push(candidate);
+            }
+            cur = "";
+          }
+        } else {
+          cur += ch;
+        }
+      }
+      const tail = cur.trim();
+      if (tail && !seen.has(tail)) {
+        seen.add(tail);
+        out.push(tail);
+      }
+    }
+  }
+  return out;
+}
+
+export function formatExtraClasspathText(entries: string[]): string {
+  const clean = entries.map((e) => e.trim()).filter(Boolean);
+  if (clean.length === 0) return "";
+  const sep = clean.some((e) => e.includes("\\") || /^[a-zA-Z]:/.test(e)) ? ";" : ":";
+  return clean.join(sep);
 }

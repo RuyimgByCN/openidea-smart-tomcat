@@ -1,3 +1,8 @@
+## 0.3.1
+- Align Run/Debug Configurations form and WebView theme tokens with native OpenIDEA Islands Light/Dark UI.
+- Achieve upstream SmartTomcat v4.8.0 parity: `.smarttomcat/<module>/conf/` bootstrap & edit preservation, `META-INF/context_local.xml` priority, session `.ser`-preserving `work/` cleanup, Extra JVM `-cp`, `StartupUrlTracker`, upstream `<TomcatInfo>`/`<envOptions>` IDEA import, 5 log categories, and `defaultAllowLinking` / `defaultCacheMaxSize` / `disableRunConfigurationProducer` settings.
+- Full-stack performance optimization: pure-Rust log tailing & IDE JDK fast path, lazy JDK invalidation, active-view-scoped snapshots, launch-spec/XML write deduplication, single-JVM safe env forwarding, backwards `RandomAccessFile` tailing, incremental directory copy, and frontend lazy splitting + 100ms debounced IPC.
+
 ## 0.3.0
 - Upgrade to OpenIDEA Plugin API 1.21 (`engines.openidea = "^1.21"`).
 - Use `build.sdks` and `build.artifacts` (API 1.21) for authoritative IDE Project JDK and Maven/Gradle/Project Structure WAR artifact discovery.

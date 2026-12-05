@@ -7,9 +7,12 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -172,17 +175,93 @@ public final class FileUtil {
         }
     }
 
+    public static boolean isPathStrictlyInsideBoundary(Path boundaryRoot, Path candidate) {
+        return boundaryRoot != null && candidate != null && candidate.startsWith(boundaryRoot);
+    }
+
+    public static Path resolveSafeSubdirectory(File boundaryRoot, String... segments) throws IOException {
+        if (boundaryRoot == null) {
+            return null;
+        }
+        Path basePath = boundaryRoot.toPath();
+        if (!Files.exists(basePath, LinkOption.NOFOLLOW_LINKS)
+                || Files.isSymbolicLink(basePath)
+                || !Files.isDirectory(basePath, LinkOption.NOFOLLOW_LINKS)) {
+            return null;
+        }
+        Path realBase = basePath.toRealPath();
+        Path current = realBase;
+        if (segments != null) {
+            for (String seg : segments) {
+                if (seg == null || seg.isEmpty()) {
+                    continue;
+                }
+                Path next = current.resolve(seg);
+                if (!Files.exists(next, LinkOption.NOFOLLOW_LINKS)
+                        || Files.isSymbolicLink(next)
+                        || !Files.isDirectory(next, LinkOption.NOFOLLOW_LINKS)) {
+                    return null;
+                }
+                Path realNext = next.toRealPath();
+                if (!isPathStrictlyInsideBoundary(realBase, realNext)) {
+                    return null;
+                }
+                current = realNext;
+            }
+        }
+        return current;
+    }
+
+    public static void deleteContentsWithin(File boundaryRoot, String... segments) throws IOException {
+        Path safeDir = resolveSafeSubdirectory(boundaryRoot, segments);
+        if (safeDir != null) {
+            deleteContents(safeDir.toFile());
+        }
+    }
+
     public static void deleteContents(File dir) throws IOException {
-        if (dir == null || !dir.isDirectory()) {
+        if (dir == null) {
             return;
         }
-        File[] children = dir.listFiles();
-        if (children == null) {
+        Path dirPath = dir.toPath();
+        if (!Files.exists(dirPath, LinkOption.NOFOLLOW_LINKS)
+                || Files.isSymbolicLink(dirPath)
+                || !Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)) {
             return;
         }
-        for (File child : children) {
-            deleteRecursively(child);
+        Path realDir = dirPath.toRealPath();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(realDir)) {
+            for (Path child : stream) {
+                deleteRecursivelyWithin(child, realDir);
+            }
         }
+    }
+
+    private static void deleteRecursivelyWithin(Path target, Path boundaryRoot) throws IOException {
+        if (target == null || !Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        Path parent = target.getParent();
+        if (parent == null || !isPathStrictlyInsideBoundary(boundaryRoot, parent.toRealPath())) {
+            return;
+        }
+        BasicFileAttributes attrs = Files.readAttributes(target, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (attrs.isSymbolicLink()) {
+            Files.deleteIfExists(target);
+            return;
+        }
+        Path realTarget = target.toRealPath();
+        if (!isPathStrictlyInsideBoundary(boundaryRoot, realTarget)) {
+            return;
+        }
+        if (attrs.isDirectory()) {
+            try (DirectoryStream<Path> stream = Files.newDirectoryStream(realTarget)) {
+                for (Path child : stream) {
+                    deleteRecursivelyWithin(child, boundaryRoot);
+                }
+            }
+        }
+        Files.deleteIfExists(realTarget);
     }
 
     public static void deleteRecursively(File target) throws IOException {

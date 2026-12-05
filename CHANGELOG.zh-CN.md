@@ -1,3 +1,6 @@
+## 0.3.2
+- 修复 `work`/`temp`/`logs` 清理逻辑（含祖先目录为符号链接的场景），禁止跟随符号链接并严格校验 `CATALINA_BASE` 真实路径边界，防止误删隔离目录外部文件。
+
 ## 0.3.1
 - 统一运行/调试配置表单与 WebView 面板的原生 OpenIDEA Islands 亮/暗色 UI 风格。
 - 对齐上游 SmartTomcat v4.8.0 特性：`.smarttomcat/<module>/conf/` 持久化配置、`META-INF/context_local.xml` 优先、`work/` 保留 Session 的 `.ser` 清理、Extra JVM `-cp`、`StartupUrlTracker`、上游 `<TomcatInfo>`/`<envOptions>` 导入、5 类日志文件分类及 `defaultAllowLinking` / `defaultCacheMaxSize` / `disableRunConfigurationProducer` 设置。

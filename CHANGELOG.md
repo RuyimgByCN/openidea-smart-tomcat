@@ -1,3 +1,6 @@
+## 0.3.2
+- Fix work/temp/logs cleanup to refuse following symbolic links (including symlinked `work`, `Catalina`, or `localhost` ancestors) and enforce strict `CATALINA_BASE` real-path boundaries so external files are never deleted.
+
 ## 0.3.1
 - Align Run/Debug Configurations form and WebView theme tokens with native OpenIDEA Islands Light/Dark UI.
 - Achieve upstream SmartTomcat v4.8.0 parity: `.smarttomcat/<module>/conf/` bootstrap & edit preservation, `META-INF/context_local.xml` priority, session `.ser`-preserving `work/` cleanup, Extra JVM `-cp`, `StartupUrlTracker`, upstream `<TomcatInfo>`/`<envOptions>` IDEA import, 5 log categories, and `defaultAllowLinking` / `defaultCacheMaxSize` / `disableRunConfigurationProducer` settings.

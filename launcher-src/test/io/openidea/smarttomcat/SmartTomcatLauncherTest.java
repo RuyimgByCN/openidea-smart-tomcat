@@ -35,6 +35,7 @@ public final class SmartTomcatLauncherTest {
         testOpenIdeaModuleInlineAndAutoJdkResolution();
         testUpstreamServerXmlContextLocalWorkSessionsExtraCpAndStartupUrl();
         testTailLinesAndIncrementalCopy();
+        testWorkCleanupRefusesSymlinksAndPreservesOutsideTargets();
         System.out.println("All SmartTomcatLauncherTest assertions passed.");
     }
 
@@ -904,6 +905,105 @@ public final class SmartTomcatLauncherTest {
             assertTrue(FileUtil.writeTextIfChanged(xmlFile, "<Server/>"));
             assertTrue(!FileUtil.writeTextIfChanged(xmlFile, "<Server/>"));
             assertTrue(FileUtil.writeTextIfChanged(xmlFile, "<Server port=\"8006\"/>"));
+        } finally {
+            FileUtil.deleteRecursively(tmp);
+        }
+    }
+
+    private static void testWorkCleanupRefusesSymlinksAndPreservesOutsideTargets() throws Exception {
+        File tmp = Files.createTempDirectory("smart-tomcat-symlink-cleanup-test").toFile();
+        try {
+            File tomcatHome = new File(tmp, "tomcat-home");
+            new File(tomcatHome, "bin").mkdirs();
+            new File(tomcatHome, "conf").mkdirs();
+            FileUtil.writeText(new File(tomcatHome, "bin/bootstrap.jar"), "stub");
+            FileUtil.writeText(new File(tomcatHome, "conf/server.xml"),
+                    "<Server port=\"8005\" shutdown=\"SHUTDOWN\"><Service name=\"Catalina\"><Connector port=\"8080\" protocol=\"HTTP/1.1\"/><Engine name=\"Catalina\"/></Service></Server>");
+
+            File webapp = new File(tmp, "app/src/main/webapp");
+            new File(webapp, "WEB-INF").mkdirs();
+            FileUtil.writeText(new File(webapp, "WEB-INF/web.xml"), "<web-app/>");
+
+            File outsideDir = new File(tmp, "outside-user-data");
+            outsideDir.mkdirs();
+            File outsideKeep = new File(outsideDir, "must-keep.txt");
+            FileUtil.writeText(outsideKeep, "important-data");
+
+            // Case 1: nested directory symlink under work/Catalina/localhost/ROOT via public materialize (cleanWorkDir = false)
+            File base = new File(tmp, "isolated-base");
+            File rootWork = new File(base, "work/Catalina/localhost/ROOT");
+            File jspDir = new File(rootWork, "org/apache/jsp");
+            jspDir.mkdirs();
+            File sessionFile = new File(rootWork, "SESSIONS.ser");
+            File cacheClass = new File(jspDir, "index_jsp.class");
+            FileUtil.writeText(sessionFile, "ser");
+            FileUtil.writeText(cacheClass, "cls");
+            Files.createSymbolicLink(new File(rootWork, "linked-user-directory").toPath(), outsideDir.toPath());
+
+            Map<String, Object> spec = new LinkedHashMap<String, Object>();
+            spec.put("tomcatHome", tomcatHome.getAbsolutePath());
+            spec.put("catalinaBase", base.getAbsolutePath());
+            spec.put("projectRoot", new File(tmp, "app").getAbsolutePath());
+            spec.put("modulePath", ".");
+            spec.put("deploymentDir", "src/main/webapp");
+            spec.put("contextPath", "/");
+            spec.put("httpPort", Integer.valueOf(8080));
+            spec.put("adminPort", Integer.valueOf(8005));
+            spec.put("cleanWorkDir", Boolean.FALSE);
+            File specFile = new File(tmp, "spec-default.json");
+            FileUtil.writeText(specFile, JsonUtil.stringify(spec));
+
+            SmartTomcatLauncher.execute(new String[]{"--action", "materialize", "--spec", specFile.getAbsolutePath()});
+            assertTrue(outsideKeep.isFile());
+            assertEq("important-data", FileUtil.readText(outsideKeep));
+            assertTrue(sessionFile.isFile());
+            assertTrue(!cacheClass.exists());
+
+            // Case 2: nested symlinked directory also survives cleanWorkDir = true & cleanCatalinaBaseDirs
+            spec.put("cleanWorkDir", Boolean.TRUE);
+            File specCleanFile = new File(tmp, "spec-clean.json");
+            FileUtil.writeText(specCleanFile, JsonUtil.stringify(spec));
+            SmartTomcatLauncher.execute(new String[]{"--action", "materialize", "--spec", specCleanFile.getAbsolutePath()});
+            assertTrue(outsideKeep.isFile());
+            assertEq("important-data", FileUtil.readText(outsideKeep));
+
+            // Case 3: symlinked ancestors (work, Catalina, localhost) refuse traversal for both materialize modes & cleanCatalinaBaseDirs
+            for (String linkedAncestor : Arrays.asList("work", "work/Catalina", "work/Catalina/localhost")) {
+                File ancestorBase = new File(tmp, "base-" + linkedAncestor.replace('/', '-'));
+                ancestorBase.mkdirs();
+                File outsideAncestor = new File(tmp, "outside-" + linkedAncestor.replace('/', '-'));
+                File outsideNested = new File(outsideAncestor, "Catalina/localhost/ROOT");
+                outsideNested.mkdirs();
+                File keepTop = new File(outsideAncestor, "must-keep.txt");
+                File keepNested = new File(outsideNested, "must-keep-nested.txt");
+                FileUtil.writeText(keepTop, "top");
+                FileUtil.writeText(keepNested, "nested");
+
+                File linkTarget = new File(ancestorBase, linkedAncestor);
+                linkTarget.getParentFile().mkdirs();
+                Files.createSymbolicLink(linkTarget.toPath(), outsideAncestor.toPath());
+
+                Map<String, Object> ancSpec = new LinkedHashMap<String, Object>(spec);
+                ancSpec.put("catalinaBase", ancestorBase.getAbsolutePath());
+
+                ancSpec.put("cleanWorkDir", Boolean.FALSE);
+                File f1 = new File(tmp, "spec-anc-false-" + linkedAncestor.replace('/', '-') + ".json");
+                FileUtil.writeText(f1, JsonUtil.stringify(ancSpec));
+                SmartTomcatLauncher.execute(new String[]{"--action", "materialize", "--spec", f1.getAbsolutePath()});
+                assertTrue(keepTop.isFile());
+                assertTrue(keepNested.isFile());
+
+                ancSpec.put("cleanWorkDir", Boolean.TRUE);
+                File f2 = new File(tmp, "spec-anc-true-" + linkedAncestor.replace('/', '-') + ".json");
+                FileUtil.writeText(f2, JsonUtil.stringify(ancSpec));
+                SmartTomcatLauncher.execute(new String[]{"--action", "materialize", "--spec", f2.getAbsolutePath()});
+                assertTrue(keepTop.isFile());
+                assertTrue(keepNested.isFile());
+
+                SmartTomcatLauncher.cleanCatalinaBaseDirs(ancestorBase);
+                assertTrue(keepTop.isFile());
+                assertTrue(keepNested.isFile());
+            }
         } finally {
             FileUtil.deleteRecursively(tmp);
         }

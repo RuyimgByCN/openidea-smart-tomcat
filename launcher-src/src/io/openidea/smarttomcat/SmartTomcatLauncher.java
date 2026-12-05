@@ -14,7 +14,11 @@ import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -708,10 +712,7 @@ public final class SmartTomcatLauncher {
     static void cleanCatalinaBaseDirs(File base) throws IOException {
         assertNotTomcatInstallation(base);
         for (String sub : Arrays.asList("work", "temp", "logs")) {
-            File dir = new File(base, sub);
-            if (dir.isDirectory()) {
-                FileUtil.deleteContents(dir);
-            }
+            FileUtil.deleteContentsWithin(base, sub);
         }
     }
 
@@ -724,9 +725,7 @@ public final class SmartTomcatLauncher {
 
         if (clear) {
             assertNotTomcatInstallation(base);
-            if (logsDir.isDirectory()) {
-                FileUtil.deleteContents(logsDir);
-            }
+            FileUtil.deleteContentsWithin(base, "logs");
             Map<String, Object> out = new LinkedHashMap<String, Object>();
             out.put("files", Collections.emptyList());
             out.put("selectedFile", "");
@@ -1062,12 +1061,21 @@ public final class SmartTomcatLauncher {
         }
 
         File localhostDir = new File(base, "conf/Catalina/localhost");
-        if (!deployTomcatApps && localhostDir.isDirectory()) {
-            File[] existing = localhostDir.listFiles();
-            if (existing != null) {
-                for (File f : existing) {
-                    if (f.isFile() && f.getName().toLowerCase(Locale.ROOT).endsWith(".xml")) {
-                        f.delete();
+        if (!deployTomcatApps) {
+            Path safeLocalhost = FileUtil.resolveSafeSubdirectory(base, "conf", "Catalina", "localhost");
+            if (safeLocalhost != null) {
+                try (DirectoryStream<Path> stream = Files.newDirectoryStream(safeLocalhost)) {
+                    for (Path child : stream) {
+                        BasicFileAttributes attrs = Files.readAttributes(child, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                        if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+                            continue;
+                        }
+                        Path realChild = child.toRealPath();
+                        String fileName = child.getFileName() != null ? child.getFileName().toString() : "";
+                        if (FileUtil.isPathStrictlyInsideBoundary(safeLocalhost, realChild)
+                                && fileName.toLowerCase(Locale.ROOT).endsWith(".xml")) {
+                            Files.deleteIfExists(realChild);
+                        }
                     }
                 }
             }
@@ -1080,7 +1088,7 @@ public final class SmartTomcatLauncher {
         }
 
         if (cleanWorkDir) {
-            FileUtil.deleteContents(new File(base, "work"));
+            FileUtil.deleteContentsWithin(base, "work");
         } else {
             cleanWorkDirPreservingSessions(base);
         }
@@ -1161,24 +1169,48 @@ public final class SmartTomcatLauncher {
         if (catalinaBase == null) {
             return;
         }
-        File workLocalhost = new File(catalinaBase, "work/Catalina/localhost");
-        if (!workLocalhost.isDirectory()) {
-            return;
+        try {
+            Path safeWorkLocalhost = FileUtil.resolveSafeSubdirectory(catalinaBase, "work", "Catalina", "localhost");
+            if (safeWorkLocalhost == null) {
+                return;
+            }
+            deleteNonSessionFilesRecursively(safeWorkLocalhost, safeWorkLocalhost);
+        } catch (IOException ignored) {
         }
-        deleteNonSessionFilesRecursively(workLocalhost);
     }
 
-    private static void deleteNonSessionFilesRecursively(File dir) {
-        File[] children = dir.listFiles();
-        if (children == null) {
-            return;
-        }
-        for (File child : children) {
-            if (child.isDirectory()) {
-                deleteNonSessionFilesRecursively(child);
-            } else if (!child.getName().toLowerCase(Locale.ROOT).endsWith(".ser")) {
-                child.delete();
+    private static void deleteNonSessionFilesRecursively(Path dir, Path cleanupRoot) {
+        try {
+            if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)
+                    || Files.isSymbolicLink(dir)
+                    || !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+                return;
             }
+            Path realDir = dir.toRealPath();
+            if (!FileUtil.isPathStrictlyInsideBoundary(cleanupRoot, realDir)) {
+                return;
+            }
+            try (DirectoryStream<Path> stream = Files.newDirectoryStream(realDir)) {
+                for (Path child : stream) {
+                    BasicFileAttributes attrs = Files.readAttributes(child, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                    if (attrs.isSymbolicLink()) {
+                        continue;
+                    }
+                    Path realChild = child.toRealPath();
+                    if (!FileUtil.isPathStrictlyInsideBoundary(cleanupRoot, realChild)) {
+                        continue;
+                    }
+                    if (attrs.isDirectory()) {
+                        deleteNonSessionFilesRecursively(realChild, cleanupRoot);
+                    } else if (attrs.isRegularFile()) {
+                        String name = child.getFileName() != null ? child.getFileName().toString() : "";
+                        if (!name.toLowerCase(Locale.ROOT).endsWith(".ser")) {
+                            Files.deleteIfExists(realChild);
+                        }
+                    }
+                }
+            }
+        } catch (IOException ignored) {
         }
     }
 

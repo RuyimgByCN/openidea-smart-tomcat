@@ -1,10 +1,13 @@
 package io.openidea.smarttomcat;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.PrintStream;
+import java.io.RandomAccessFile;
 import java.lang.management.ManagementFactory;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -17,9 +20,13 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Pure-Java 8 launcher and tooling CLI for OpenIDEA SmartTomcat.
@@ -235,6 +242,7 @@ public final class SmartTomcatLauncher {
         Map<String, String> childEnvOverrides = JsonUtil.stringMap(spec, "childEnvOverrides");
         boolean passParentEnvs = JsonUtil.bool(spec, "passParentEnvs", true);
         boolean applyEnvInChild = JsonUtil.bool(spec, "applyEnvInChild", false);
+        boolean debugChild = JsonUtil.bool(spec, "debugChild", false);
 
         String currentJavaHome = canonicalOrRaw(System.getProperty("java.home", ""));
         String normalizedJreHome = jreHome;
@@ -258,6 +266,7 @@ public final class SmartTomcatLauncher {
         boolean jdwpActive = isJdwpActive();
 
         boolean needsChildProcess = customJre
+                || debugChild
                 || (!jdwpActive && (!passParentEnvs || !childEnvOverrides.isEmpty()
                         || (applyEnvInChild && !envVars.isEmpty())));
 
@@ -299,11 +308,22 @@ public final class SmartTomcatLauncher {
             }
         });
 
+        final StartupUrlTracker tracker = new StartupUrlTracker(contextPath, httpPort, sslEnabled, sslPort);
+        final PrintStream origOut = System.out;
+        final PrintStream origErr = System.err;
         try {
+            LineObservingPrintStream outProxy = new LineObservingPrintStream(origOut, origOut, tracker);
+            LineObservingPrintStream errProxy = new LineObservingPrintStream(origErr, origOut, tracker);
+            System.setOut(outProxy);
+            System.setErr(errProxy);
             Class<?> bootstrapClass = Class.forName("org.apache.catalina.startup.Bootstrap");
             Method mainMethod = bootstrapClass.getMethod("main", String[].class);
             mainMethod.invoke(null, (Object) new String[]{"start"});
+            outProxy.flush();
+            errProxy.flush();
         } finally {
+            System.setOut(origOut);
+            System.setErr(origErr);
             deletePidFileIfMatches(bootBase, launcherPid);
         }
     }
@@ -386,6 +406,11 @@ public final class SmartTomcatLauncher {
         List<String> cmd = new ArrayList<String>();
         cmd.add(javaBin);
         cmd.add("-XX:+IgnoreUnrecognizedVMOptions");
+        if (JsonUtil.bool(spec, "debugChild", false)) {
+            cmd.add(childIsJava9Plus
+                    ? "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0"
+                    : "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=0");
+        }
         if (childIsJava9Plus) {
             cmd.add("--add-opens=java.base/java.lang=ALL-UNNAMED");
             cmd.add("--add-opens=java.base/java.io=ALL-UNNAMED");
@@ -406,11 +431,31 @@ public final class SmartTomcatLauncher {
             cmd.add("-Djava.util.logging.config.file=" + loggingProps.getAbsolutePath());
             cmd.add("-Djava.util.logging.manager=org.apache.juli.ClassLoaderLogManager");
         }
-        String cp = new File(prep.tomcatHome, "bin/bootstrap.jar").getAbsolutePath()
-                + File.pathSeparator
-                + new File(prep.tomcatHome, "bin/tomcat-juli.jar").getAbsolutePath();
+        Set<String> cpEntries = new LinkedHashSet<String>();
+        cpEntries.add(new File(prep.tomcatHome, "bin/bootstrap.jar").getAbsolutePath());
+        cpEntries.add(new File(prep.tomcatHome, "bin/tomcat-juli.jar").getAbsolutePath());
+        String projectRoot = JsonUtil.str(spec, "projectRoot", "");
+        File rootDir = projectRoot.trim().isEmpty() ? null : new File(projectRoot.trim());
+        for (String extra : JsonUtil.stringList(spec, "extraClasspath")) {
+            String trimmed = extra == null ? "" : extra.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            File f = new File(trimmed);
+            if (!f.isAbsolute() && rootDir != null) {
+                f = new File(rootDir, trimmed);
+            }
+            cpEntries.add(f.getAbsolutePath());
+        }
+        StringBuilder cp = new StringBuilder();
+        for (String entry : cpEntries) {
+            if (cp.length() > 0) {
+                cp.append(File.pathSeparator);
+            }
+            cp.append(entry);
+        }
         cmd.add("-cp");
-        cmd.add(cp);
+        cmd.add(cp.toString());
         cmd.add("org.apache.catalina.startup.Bootstrap");
         cmd.add("start");
         return cmd;
@@ -456,10 +501,19 @@ public final class SmartTomcatLauncher {
         };
         Runtime.getRuntime().addShutdownHook(hook);
 
+        String contextPath = TomcatXmlUtil.normalizeContextPath(JsonUtil.str(spec, "contextPath", "/"));
+        int httpPort = JsonUtil.integer(spec, "httpPort", 8080);
+        boolean sslEnabled = JsonUtil.bool(spec, "sslEnabled", false);
+        int sslPort = JsonUtil.integer(spec, "sslPort", 8443);
+        StartupUrlTracker tracker = new StartupUrlTracker(contextPath, httpPort, sslEnabled, sslPort);
+
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 System.out.println(line);
+                for (String url : tracker.onLine(line)) {
+                    System.out.println(url);
+                }
             }
         }
         int code = proc.waitFor();
@@ -729,17 +783,63 @@ public final class SmartTomcatLauncher {
     }
 
     static String readTailLines(File file, int maxLines) throws IOException {
-        String text = FileUtil.readText(file);
-        String[] lines = text.split("\r?\n", -1);
-        int start = Math.max(0, lines.length - maxLines);
-        StringBuilder sb = new StringBuilder();
-        for (int i = start; i < lines.length; i++) {
-            if (i > start) {
-                sb.append('\n');
+        final long MAX_TAIL_BYTES = 4L * 1024L * 1024L;
+        final int CHUNK_SIZE = 8192;
+        int limit = Math.max(1, maxLines);
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            long fileLen = raf.length();
+            if (fileLen == 0L) {
+                return "";
             }
-            sb.append(lines[i]);
+            long minPos = Math.max(0L, fileLen - MAX_TAIL_BYTES);
+            long end = fileLen;
+            long startOffset = minPos;
+            int newlineCount = 0;
+            byte[] chunk = new byte[CHUNK_SIZE];
+
+            while (end > minPos) {
+                long chunkStart = Math.max(minPos, end - CHUNK_SIZE);
+                int toRead = (int) (end - chunkStart);
+                raf.seek(chunkStart);
+                raf.readFully(chunk, 0, toRead);
+                boolean found = false;
+                for (int i = toRead - 1; i >= 0; i--) {
+                    if (chunk[i] == '\n') {
+                        newlineCount++;
+                        if (newlineCount == limit) {
+                            startOffset = chunkStart + i + 1;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if (found) {
+                    break;
+                }
+                end = chunkStart;
+            }
+
+            if (newlineCount < limit && minPos == 0L) {
+                startOffset = 0L;
+            }
+
+            int tailLen = (int) (fileLen - startOffset);
+            if (tailLen <= 0) {
+                return "";
+            }
+            byte[] tailBytes = new byte[tailLen];
+            raf.seek(startOffset);
+            raf.readFully(tailBytes);
+
+            int textOffset = 0;
+            if (startOffset > 0L) {
+                while (textOffset < tailBytes.length && (tailBytes[textOffset] & 0xC0) == 0x80) {
+                    textOffset++;
+                }
+            }
+            String text = new String(tailBytes, textOffset, tailBytes.length - textOffset, StandardCharsets.UTF_8);
+            return text.indexOf('\r') >= 0 ? text.replace("\r\n", "\n") : text;
         }
-        return sb.toString();
     }
 
     static PreparedConfig prepareDocuments(Map<String, Object> spec, boolean materializeCert) throws Exception {
@@ -819,10 +919,19 @@ public final class SmartTomcatLauncher {
         String contextPath = TomcatXmlUtil.normalizeContextPath(JsonUtil.str(spec, "contextPath", "/"));
         String contextFileName = TomcatXmlUtil.contextXmlBaseName(contextPath) + ".xml";
 
+        String modulePath = JsonUtil.str(spec, "modulePath", ".");
+        File projectConfDir = resolveProjectConfDir(projectRoot, modulePath);
         File sourceServerXml = new File(catalinaBase, "conf/server.xml");
         boolean preserveCustomConf = JsonUtil.bool(spec, "preserveCustomConf", false);
         if (!preserveCustomConf || !sourceServerXml.isFile()) {
-            sourceServerXml = new File(tomcatHome, "conf/server.xml");
+            File projectServerXml = (projectConfDir != null && !overlapsTomcatHome(tomcatHome, projectConfDir))
+                    ? new File(projectConfDir, "server.xml")
+                    : null;
+            if (projectServerXml != null && projectServerXml.isFile()) {
+                sourceServerXml = projectServerXml;
+            } else {
+                sourceServerXml = new File(tomcatHome, "conf/server.xml");
+            }
         }
         if (!sourceServerXml.isFile()) {
             throw new IllegalArgumentException("Missing conf/server.xml in " + tomcatHome);
@@ -853,8 +962,11 @@ public final class SmartTomcatLauncher {
                 customContextXml = f;
             }
         } else {
+            File localMetaInfContext = new File(docBaseFile, "META-INF/context_local.xml");
             File metaInfContext = new File(docBaseFile, "META-INF/context.xml");
-            if (metaInfContext.isFile()) {
+            if (localMetaInfContext.isFile()) {
+                customContextXml = localMetaInfContext;
+            } else if (metaInfContext.isFile()) {
                 customContextXml = metaInfContext;
             }
         }
@@ -933,7 +1045,20 @@ public final class SmartTomcatLauncher {
 
         File targetConf = new File(base, "conf");
         if (!preserveCustomConf || !new File(targetConf, "server.xml").isFile()) {
-            FileUtil.copyDirectory(new File(prep.tomcatHome, "conf"), targetConf);
+            String projectRoot = JsonUtil.str(spec, "projectRoot", "");
+            String modulePath = JsonUtil.str(spec, "modulePath", ".");
+            File projectConfDir = resolveProjectConfDir(projectRoot, modulePath);
+            if (projectConfDir != null && !overlapsTomcatHome(prep.tomcatHome, projectConfDir)) {
+                if (!projectConfDir.isDirectory() || isDirectoryEmpty(projectConfDir)) {
+                    if (!projectConfDir.exists() && !projectConfDir.mkdirs()) {
+                        throw new IOException("Failed to create project SmartTomcat conf directory: " + projectConfDir);
+                    }
+                    FileUtil.copyDirectory(new File(prep.tomcatHome, "conf"), projectConfDir);
+                }
+                FileUtil.copyDirectory(projectConfDir, targetConf);
+            } else {
+                FileUtil.copyDirectory(new File(prep.tomcatHome, "conf"), targetConf);
+            }
         }
 
         File localhostDir = new File(base, "conf/Catalina/localhost");
@@ -956,10 +1081,229 @@ public final class SmartTomcatLauncher {
 
         if (cleanWorkDir) {
             FileUtil.deleteContents(new File(base, "work"));
+        } else {
+            cleanWorkDirPreservingSessions(base);
         }
 
-        FileUtil.writeText(new File(base, "conf/server.xml"), prep.serverXml);
-        FileUtil.writeText(new File(localhostDir, prep.contextFileName), prep.contextXml);
+        FileUtil.writeTextIfChanged(new File(base, "conf/server.xml"), prep.serverXml);
+        FileUtil.writeTextIfChanged(new File(localhostDir, prep.contextFileName), prep.contextXml);
+    }
+
+    static File resolveProjectConfDir(String projectRoot, String modulePath) {
+        if (projectRoot == null || projectRoot.trim().isEmpty()) {
+            return null;
+        }
+        File rootDir = new File(projectRoot.trim());
+        String rawMod = modulePath == null ? "" : modulePath.trim().replace('\\', '/');
+        while (rawMod.endsWith("/")) {
+            rawMod = rawMod.substring(0, rawMod.length() - 1);
+        }
+        String moduleName;
+        if (!rawMod.isEmpty() && !".".equals(rawMod)) {
+            int slash = rawMod.lastIndexOf('/');
+            moduleName = slash >= 0 ? rawMod.substring(slash + 1) : rawMod;
+        } else {
+            moduleName = rootDir.getName();
+        }
+        String safeModule = sanitizeFolderName(moduleName);
+        return new File(new File(new File(rootDir, ".smarttomcat"), safeModule), "conf");
+    }
+
+    private static String sanitizeFolderName(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return "default";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if ((c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.'
+                    || c == '_'
+                    || c == '-') {
+                sb.append(c);
+            } else {
+                sb.append('_');
+            }
+        }
+        String out = sb.toString();
+        if (out.isEmpty() || ".".equals(out) || "..".equals(out)) {
+            return "default";
+        }
+        return out;
+    }
+
+    private static boolean overlapsTomcatHome(File tomcatHome, File dir) {
+        if (tomcatHome == null || dir == null) {
+            return false;
+        }
+        try {
+            Path realHome = FileUtil.resolveRealOrCanonical(tomcatHome);
+            Path realDir = FileUtil.resolveRealOrCanonical(dir);
+            return FileUtil.isSamePath(dir, tomcatHome)
+                    || realDir.startsWith(realHome)
+                    || realHome.startsWith(realDir);
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isDirectoryEmpty(File dir) {
+        if (dir == null || !dir.isDirectory()) {
+            return false;
+        }
+        String[] entries = dir.list();
+        return entries == null || entries.length == 0;
+    }
+
+    static void cleanWorkDirPreservingSessions(File catalinaBase) {
+        if (catalinaBase == null) {
+            return;
+        }
+        File workLocalhost = new File(catalinaBase, "work/Catalina/localhost");
+        if (!workLocalhost.isDirectory()) {
+            return;
+        }
+        deleteNonSessionFilesRecursively(workLocalhost);
+    }
+
+    private static void deleteNonSessionFilesRecursively(File dir) {
+        File[] children = dir.listFiles();
+        if (children == null) {
+            return;
+        }
+        for (File child : children) {
+            if (child.isDirectory()) {
+                deleteNonSessionFilesRecursively(child);
+            } else if (!child.getName().toLowerCase(Locale.ROOT).endsWith(".ser")) {
+                child.delete();
+            }
+        }
+    }
+
+    static final class StartupUrlTracker {
+        private static final Pattern HTTP_NIO = Pattern.compile("http-nio-(\\d+)");
+        private static final Pattern HTTPS_NIO = Pattern.compile("https-jsse-nio-(\\d+)");
+
+        private final String contextPath;
+        private final int configuredHttpPort;
+        private final boolean sslEnabled;
+        private final int configuredSslPort;
+        private final List<String> httpPorts = new ArrayList<String>();
+        private final List<String> httpsPorts = new ArrayList<String>();
+        private boolean printed;
+
+        StartupUrlTracker(String contextPath, int configuredHttpPort, boolean sslEnabled, int configuredSslPort) {
+            this.contextPath = TomcatXmlUtil.normalizeContextPath(contextPath);
+            this.configuredHttpPort = configuredHttpPort;
+            this.sslEnabled = sslEnabled;
+            this.configuredSslPort = configuredSslPort;
+        }
+
+        synchronized List<String> onLine(String line) {
+            if (printed || line == null) {
+                return Collections.emptyList();
+            }
+            if (line.trim().startsWith("at ")) {
+                return Collections.emptyList();
+            }
+            Matcher httpMatcher = HTTP_NIO.matcher(line);
+            if (httpMatcher.find()) {
+                String p = httpMatcher.group(1);
+                if (!httpPorts.contains(p)) {
+                    httpPorts.add(p);
+                }
+                return Collections.emptyList();
+            }
+            Matcher httpsMatcher = HTTPS_NIO.matcher(line);
+            if (httpsMatcher.find()) {
+                String p = httpsMatcher.group(1);
+                if (!httpsPorts.contains(p)) {
+                    httpsPorts.add(p);
+                }
+                return Collections.emptyList();
+            }
+            if (line.contains("org.apache.catalina.startup.Catalina start")
+                    || line.contains("org.apache.catalina.startup.Catalina.start")) {
+                if (httpPorts.isEmpty() && httpsPorts.isEmpty()) {
+                    if (configuredHttpPort > 0) {
+                        httpPorts.add(Integer.toString(configuredHttpPort));
+                    }
+                    if (sslEnabled && configuredSslPort > 0) {
+                        httpsPorts.add(Integer.toString(configuredSslPort));
+                    }
+                }
+                List<String> urls = new ArrayList<String>();
+                String pathSuffix = "/".equals(contextPath) ? "/" : contextPath + "/";
+                for (String p : httpPorts) {
+                    String hostPart = "80".equals(p) ? "localhost" : "localhost:" + p;
+                    urls.add("http://" + hostPart + pathSuffix);
+                }
+                for (String p : httpsPorts) {
+                    String hostPart = "443".equals(p) ? "localhost" : "localhost:" + p;
+                    urls.add("https://" + hostPart + pathSuffix);
+                }
+                printed = true;
+                return urls;
+            }
+            return Collections.emptyList();
+        }
+    }
+
+    private static final class LineObservingPrintStream extends PrintStream {
+        private final PrintStream urlSink;
+        private final StartupUrlTracker tracker;
+        private final ByteArrayOutputStream lineBuf = new ByteArrayOutputStream();
+
+        LineObservingPrintStream(PrintStream delegate, PrintStream urlSink, StartupUrlTracker tracker) {
+            super(delegate, true);
+            this.urlSink = urlSink;
+            this.tracker = tracker;
+        }
+
+        @Override
+        public synchronized void write(int b) {
+            super.write(b);
+            if (b == '\n') {
+                dispatchBufferedLine();
+            } else if (b != '\r') {
+                lineBuf.write(b);
+            }
+        }
+
+        @Override
+        public synchronized void write(byte[] buf, int off, int len) {
+            super.write(buf, off, len);
+            if (buf == null) {
+                return;
+            }
+            for (int i = off; i < off + len; i++) {
+                byte b = buf[i];
+                if (b == '\n') {
+                    dispatchBufferedLine();
+                } else if (b != '\r') {
+                    lineBuf.write(b);
+                }
+            }
+        }
+
+        @Override
+        public synchronized void flush() {
+            if (lineBuf.size() > 0) {
+                dispatchBufferedLine();
+            }
+            super.flush();
+        }
+
+        private void dispatchBufferedLine() {
+            byte[] bytes = lineBuf.toByteArray();
+            lineBuf.reset();
+            String line = new String(bytes, StandardCharsets.UTF_8);
+            for (String url : tracker.onLine(line)) {
+                urlSink.println(url);
+            }
+        }
     }
 
     private static String resolveBuildMode(String mode, String projectRoot) {

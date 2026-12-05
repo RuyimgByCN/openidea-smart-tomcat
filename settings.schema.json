@@ -41,6 +41,21 @@
       "default": "auto",
       "group": "Defaults"
     },
+    "defaultAllowLinking": {
+      "type": "boolean",
+      "title": "Allow symlinks by default (allowLinking)",
+      "description": "Enable Tomcat Context Resources allowLinking for newly created configurations.",
+      "default": false,
+      "group": "Defaults"
+    },
+    "defaultCacheMaxSize": {
+      "type": "integer",
+      "title": "Default static resource cache max size (KB)",
+      "description": "Maximum Tomcat StandardRoot static resource cache size in kilobytes for new configurations.",
+      "default": 102400,
+      "minimum": 0,
+      "group": "Defaults"
+    },
     "autoOpenBrowser": {
       "type": "boolean",
       "title": "Open browser after launch by default",
@@ -53,6 +68,13 @@
       "title": "Auto-detect webapp modules",
       "description": "Scan project modules for WEB-INF/web.xml, Maven WAR modules, and Gradle war plugins automatically.",
       "default": true,
+      "group": "Behavior"
+    },
+    "disableRunConfigurationProducer": {
+      "type": "boolean",
+      "title": "Disable editor gutter & context run producer",
+      "description": "Hide SmartTomcat run/debug gutter icons on web.xml and Java/Kotlin servlet entrypoints.",
+      "default": false,
       "group": "Behavior"
     },
     "consoleHighlighting": {

@@ -225,6 +225,7 @@ pub fn render_service_details(
                 env_vars: cfg.env_vars.clone(),
                 pass_parent_envs: cfg.pass_parent_envs,
                 apply_env_in_child: false,
+                debug_child: false,
                 open_browser: cfg.open_browser,
                 app_url: url.clone(),
                 child_env_overrides: BTreeMap::new(),

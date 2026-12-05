@@ -31,6 +31,13 @@ interface Props {
   onBuildModule: (id: string) => Promise<void>;
   onOpenBrowser: (id: string) => Promise<void>;
   onBrowseDir: (title: string, initial: string, relative: boolean) => Promise<string | null>;
+  onBrowseFile?: (
+    title: string,
+    extensions: string[],
+    filterName: string,
+    relative: boolean,
+  ) => Promise<string | null>;
+  onOpenInRunConfigs?: (id: string) => Promise<void>;
   onRefreshJdks: (modulePath?: string) => Promise<void>;
   onGoToServers: () => void;
 }
@@ -56,6 +63,8 @@ export function ConfigEditor({
   onBuildModule,
   onOpenBrowser,
   onBrowseDir,
+  onBrowseFile,
+  onOpenInRunConfigs,
   onRefreshJdks,
   onGoToServers,
 }: Props) {
@@ -226,6 +235,18 @@ export function ConfigEditor({
           >
             ⧉
           </button>
+          {onOpenInRunConfigs ? (
+            <button
+              type="button"
+              className="btn icon-btn sm"
+              onClick={() => void onOpenInRunConfigs(draft.id)}
+              disabled={busy}
+              title={t.editInRunConfigs}
+              aria-label={t.editInRunConfigs}
+            >
+              ↗
+            </button>
+          ) : null}
           <button
             type="button"
             className="btn icon-btn sm danger"
@@ -255,6 +276,7 @@ export function ConfigEditor({
         busy={busy}
         onUpdate={update}
         onBrowseDir={onBrowseDir}
+        onBrowseFile={onBrowseFile}
         onRefreshJdks={onRefreshJdks}
         onGoToServers={onGoToServers}
       />

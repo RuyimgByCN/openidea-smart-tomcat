@@ -8,6 +8,7 @@ use openidea_plugin::{Error, Project, host};
 
 pub static LAUNCHER_JAR: &[u8] = include_bytes!("../launcher/smart-tomcat-launcher.jar");
 const LAUNCHER_JAR_NAME: &str = concat!("smart-tomcat-launcher-", env!("CARGO_PKG_VERSION"), ".jar");
+const RUST_LOG_READ_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 pub fn join_host_path(dir: &str, name: &str) -> String {
     let sep = if is_windows_path(dir) { '\\' } else { '/' };
@@ -149,6 +150,12 @@ pub fn write_launch_spec(plugin_dir: &str, spec: &LaunchSpec) -> Result<String, 
     let spec_path = join_host_path(plugin_dir, &file_name);
     let payload = serde_json::to_string_pretty(spec)
         .map_err(|e| Error::Failed(format!("Failed to serialize launch spec: {e}")))?;
+    if let Ok(st) = host::fs::stat(&spec_path)
+        && st.size == payload.len() as u64
+        && host::fs::read_file(&spec_path).ok().as_deref() == Some(payload.as_str())
+    {
+        return Ok(spec_path);
+    }
     host::fs::write_file(&spec_path, &payload)?;
     Ok(spec_path)
 }
@@ -234,7 +241,26 @@ pub fn build_java_boot_args(
     };
     let bootstrap_jar = join_host_path(&join_host_path(&server.tomcat_home, "bin"), "bootstrap.jar");
     let juli_jar = join_host_path(&join_host_path(&server.tomcat_home, "bin"), "tomcat-juli.jar");
-    let classpath = format!("{launcher_jar}{cp_sep}{bootstrap_jar}{cp_sep}{juli_jar}");
+    let mut cp_parts = vec![
+        launcher_jar.to_owned(),
+        bootstrap_jar,
+        juli_jar,
+    ];
+    for extra in &cfg.extra_classpath {
+        let trimmed = extra.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resolved = if is_absolute_path(trimmed) || cfg.project_root.trim().is_empty() {
+            trimmed.to_owned()
+        } else {
+            join_host_path(cfg.project_root.trim(), trimmed)
+        };
+        if !cp_parts.contains(&resolved) {
+            cp_parts.push(resolved);
+        }
+    }
+    let classpath = cp_parts.join(cp_sep);
 
     let temp_dir = join_host_path(catalina_base, "temp");
     let logging_props = join_host_path(&join_host_path(catalina_base, "conf"), "logging.properties");
@@ -309,6 +335,12 @@ pub fn detect_servers(project: Option<&Project>) -> Result<Vec<ProbeResult>, Err
     }
     serde_json::from_str::<Vec<ProbeResult>>(out.stdout.trim())
         .map_err(|e| Error::Failed(format!("Invalid detect JSON: {e}")))
+}
+
+pub fn is_path_inside_project(path: &str, project_root: &str) -> bool {
+    let p = normalize_lexical_path(path);
+    let r = normalize_lexical_path(project_root);
+    !p.is_empty() && !r.is_empty() && (p == r || p.starts_with(&format!("{}/", r.trim_end_matches('/'))))
 }
 
 pub fn detect_jdks(
@@ -515,6 +547,100 @@ pub fn clean_cache(catalina_base: &str, project: Option<&Project>) -> Result<(),
     Ok(())
 }
 
+pub fn tail_lines_from_bytes(bytes: &[u8], max_lines: usize) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let limit = max_lines.max(1);
+    let mut newlines = 0usize;
+    let mut start = 0usize;
+    for idx in (0..bytes.len()).rev() {
+        if bytes[idx] == b'\n' {
+            newlines += 1;
+            if newlines == limit {
+                start = idx + 1;
+                break;
+            }
+        }
+    }
+    let slice = &bytes[start..];
+    let text = String::from_utf8_lossy(slice);
+    if text.contains('\r') {
+        text.replace("\r\n", "\n")
+    } else {
+        text.into_owned()
+    }
+}
+
+pub fn try_read_logs_rust(
+    catalina_base: &str,
+    file: Option<&str>,
+    tail: u32,
+) -> Option<LogsResult> {
+    let plugin_dir = host::fs::plugin_dir().ok()?;
+    if !is_path_inside_project(catalina_base, &plugin_dir) {
+        return None;
+    }
+    let logs_dir = join_host_path(catalina_base, "logs");
+    let entries = match host::fs::read_dir(&logs_dir) {
+        Ok(list) => list,
+        Err(Error::NotFound(_)) => {
+            return Some(LogsResult {
+                files: Vec::new(),
+                selected_file: String::new(),
+                content: String::new(),
+            });
+        }
+        Err(_) => return None,
+    };
+
+    let mut file_meta: Vec<(String, u64, u64)> = Vec::new();
+    for entry in entries {
+        if entry.kind != openidea_plugin::FileKind::File {
+            continue;
+        }
+        let path = join_host_path(&logs_dir, &entry.name);
+        let Ok(st) = host::fs::stat(&path) else {
+            continue;
+        };
+        file_meta.push((entry.name, st.modified.unwrap_or(0), st.size));
+    }
+    file_meta.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let files: Vec<String> = file_meta.iter().map(|(name, _, _)| name.clone()).collect();
+    let requested = file.map(str::trim).filter(|s| !s.is_empty());
+    let selected = requested
+        .filter(|req| files.iter().any(|name| name == *req))
+        .map(str::to_owned)
+        .unwrap_or_else(|| files.first().cloned().unwrap_or_default());
+
+    if selected.is_empty() {
+        return Some(LogsResult {
+            files,
+            selected_file: String::new(),
+            content: String::new(),
+        });
+    }
+
+    let selected_size = file_meta
+        .iter()
+        .find(|(name, _, _)| name == &selected)
+        .map(|(_, _, size)| *size)
+        .unwrap_or(0);
+    if selected_size > RUST_LOG_READ_MAX_BYTES {
+        return None;
+    }
+
+    let target_path = join_host_path(&logs_dir, &selected);
+    let bytes = host::fs::read_bytes(&target_path).ok()?;
+    let content = tail_lines_from_bytes(&bytes, tail.max(1) as usize);
+    Some(LogsResult {
+        files,
+        selected_file: selected,
+        content,
+    })
+}
+
 pub fn read_logs(
     catalina_base: &str,
     file: Option<&str>,
@@ -522,6 +648,11 @@ pub fn read_logs(
     clear: bool,
     project: Option<&Project>,
 ) -> Result<LogsResult, Error> {
+    if !clear
+        && let Some(res) = try_read_logs_rust(catalina_base, file, tail)
+    {
+        return Ok(res);
+    }
     let (_, jar_path) = ensure_launcher_jar()?;
     let mut cmd = Command::new("java")
         .arg("-cp")
@@ -650,6 +781,22 @@ mod tests {
         );
         assert!(jdk8_args.contains(&"-Xmx512m".to_owned()));
         assert!(!jdk8_args.iter().any(|a| a.starts_with("--add-opens=")));
+
+        let mut cp_cfg = cfg.clone();
+        cp_cfg.project_root = "/tmp/demo-proj".into();
+        cp_cfg.extra_classpath = vec!["libs/extra.jar".into(), "/opt/shared/api.jar".into()];
+        let cp_args = build_java_boot_args(
+            "/data/smart-tomcat-launcher-0.1.0.jar",
+            &server,
+            &cp_cfg,
+            "/data/catalina-base/abc-demo",
+            "/data/spec-abc-demo.json",
+            true,
+        );
+        let cp_idx = cp_args.iter().position(|a| a == "-cp").unwrap();
+        let cp_val = &cp_args[cp_idx + 1];
+        assert!(cp_val.contains("/tmp/demo-proj/libs/extra.jar"));
+        assert!(cp_val.contains("/opt/shared/api.jar"));
     }
 
     #[test]
@@ -725,5 +872,86 @@ mod tests {
         assert!(stop_cmd.contains("--action stop --admin-port 8005 --wait-port 8080 --catalina-base \""));
         assert!(!stop_cmd.contains(';'));
         assert!(!stop_cmd.contains('|'));
+    }
+
+    #[test]
+    fn tail_lines_matches_split_semantics() {
+        assert_eq!(tail_lines_from_bytes(b"", 10), "");
+        assert_eq!(tail_lines_from_bytes(b"a\nb\nc\n", 2), "c\n");
+        assert_eq!(tail_lines_from_bytes(b"a\nb\nc", 2), "b\nc");
+        assert_eq!(tail_lines_from_bytes(b"a\r\nb\r\nc\r\n", 2), "c\n");
+        assert_eq!(tail_lines_from_bytes(b"only-one-line", 5), "only-one-line");
+    }
+
+    #[test]
+    fn rust_read_logs_and_spec_dedup_avoid_extra_io() {
+        use openidea_plugin::mock::MockHost;
+
+        let mock = MockHost::install().with_capabilities(&["process:java"]);
+        let java_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let java_calls_clone = std::sync::Arc::clone(&java_calls);
+        mock.on_process("java", move |_, _| {
+            java_calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(Error::Failed("java should not run for plugin_dir logs".into()))
+        });
+
+        let plugin_dir = host::fs::plugin_dir().unwrap();
+        let base = join_host_path(&plugin_dir, "catalina-base/perf-logs");
+        let log_path = join_host_path(&join_host_path(&base, "logs"), "catalina.out");
+        mock.add_external_file(&log_path, "line1\nline2\nline3\n");
+
+        let res = read_logs(&base, None, 2, false, None).unwrap();
+        assert_eq!(res.files, vec!["catalina.out".to_owned()]);
+        assert_eq!(res.selected_file, "catalina.out");
+        assert_eq!(res.content, "line3\n");
+        assert_eq!(java_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let spec = LaunchSpec {
+            config_id: "cfg-spec-dedup".into(),
+            config_name: "Spec Dedup".into(),
+            project_root: "/tmp/proj".into(),
+            tomcat_home: "/opt/tomcat".into(),
+            major_version: 10,
+            catalina_base: base,
+            deployment_dir: "src/main/webapp".into(),
+            module_path: ".".into(),
+            context_path: "/".into(),
+            http_port: 8080,
+            admin_port: 8005,
+            ajp_enabled: false,
+            ajp_port: 8009,
+            ssl_enabled: false,
+            ssl_port: 8443,
+            ssl_keystore_path: String::new(),
+            ssl_keystore_pass: String::new(),
+            uri_encoding: "UTF-8".into(),
+            vm_options_list: vec![],
+            extra_classpath: vec![],
+            context_xml_path: String::new(),
+            reloadable: true,
+            allow_linking: false,
+            caching_allowed: true,
+            cache_max_size: 102400,
+            deploy_tomcat_apps: false,
+            clean_work_dir: false,
+            include_provided: false,
+            preserve_custom_conf: false,
+            jre_home: String::new(),
+            before_launch_build: "none".into(),
+            open_idea_data_dir: String::new(),
+            dependencies: vec![],
+            sibling_modules: vec![],
+            env_vars: BTreeMap::new(),
+            pass_parent_envs: true,
+            apply_env_in_child: false,
+            debug_child: false,
+            open_browser: false,
+            app_url: String::new(),
+            child_env_overrides: BTreeMap::new(),
+        };
+        let p1 = write_launch_spec(&plugin_dir, &spec).unwrap();
+        let p2 = write_launch_spec(&plugin_dir, &spec).unwrap();
+        assert_eq!(p1, p2);
+        assert!(host::fs::stat(&p1).is_ok());
     }
 }

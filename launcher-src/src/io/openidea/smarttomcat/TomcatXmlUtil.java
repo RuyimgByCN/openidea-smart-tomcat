@@ -17,6 +17,7 @@ import javax.xml.transform.stream.StreamResult;
 import java.io.File;
 import java.io.StringReader;
 import java.io.StringWriter;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -98,10 +99,24 @@ public final class TomcatXmlUtil {
             }
         }
 
+        NodeList hosts = doc.getElementsByTagName("Host");
+        List<Element> hostList = new ArrayList<Element>();
+        for (int i = 0; i < hosts.getLength(); i++) {
+            Node n = hosts.item(i);
+            if (n instanceof Element) {
+                hostList.add((Element) n);
+            }
+        }
+        for (Element hostEl : hostList) {
+            removeDirectChildren(hostEl, "Context");
+        }
+
         NodeList connectors = doc.getElementsByTagName("Connector");
         boolean patchedHttp = false;
         boolean patchedHttps = false;
         boolean patchedAjp = false;
+        Element patchedHttpConn = null;
+        List<Element> sslConnectors = new ArrayList<Element>();
         Element firstService = null;
         NodeList services = doc.getElementsByTagName("Service");
         if (services.getLength() > 0 && services.item(0) instanceof Element) {
@@ -129,19 +144,39 @@ public final class TomcatXmlUtil {
                 conn.setAttribute("URIEncoding", encoding);
                 if (sslEnabled && sslPort > 0) {
                     conn.setAttribute("redirectPort", String.valueOf(sslPort));
+                } else {
+                    conn.removeAttribute("redirectPort");
                 }
                 patchedHttp = true;
+                patchedHttpConn = conn;
             } else if (isAjp && ajpEnabled && ajpPort > 0 && !patchedAjp) {
                 conn.setAttribute("port", String.valueOf(ajpPort));
                 if (sslEnabled && sslPort > 0) {
                     conn.setAttribute("redirectPort", String.valueOf(sslPort));
+                } else {
+                    conn.removeAttribute("redirectPort");
                 }
                 patchedAjp = true;
-            } else if (isSsl && sslEnabled && sslPort > 0 && !patchedHttps) {
-                conn.setAttribute("port", String.valueOf(sslPort));
-                conn.setAttribute("URIEncoding", encoding);
-                applyKeystoreToSslConnector(doc, conn, sslKeystorePath, ksPass, ksType, majorVersion);
-                patchedHttps = true;
+            } else if (isSsl) {
+                sslConnectors.add(conn);
+                if (sslEnabled && sslPort > 0 && !patchedHttps) {
+                    conn.setAttribute("port", String.valueOf(sslPort));
+                    conn.setAttribute("URIEncoding", encoding);
+                    applyKeystoreToSslConnector(doc, conn, sslKeystorePath, ksPass, ksType, majorVersion);
+                    patchedHttps = true;
+                }
+            }
+        }
+
+        if (!sslEnabled || sslPort <= 0) {
+            if (patchedHttpConn != null) {
+                patchedHttpConn.removeAttribute("redirectPort");
+            }
+            for (Element sslConn : sslConnectors) {
+                Node parent = sslConn.getParentNode();
+                if (parent != null) {
+                    parent.removeChild(sslConn);
+                }
             }
         }
 

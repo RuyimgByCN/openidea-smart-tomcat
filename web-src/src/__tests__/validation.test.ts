@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { formatAppUrl, normalizeContextPath, validateConfigForm } from "../bridge";
-import { DEMO_SNAPSHOT } from "../types";
+import { DEMO_SNAPSHOT } from "../demoSnapshot";
 
 describe("SmartTomcat UI validation and URL helpers", () => {
   it("normalizes context paths consistently", () => {

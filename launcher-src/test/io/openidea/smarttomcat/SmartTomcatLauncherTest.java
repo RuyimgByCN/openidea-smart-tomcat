@@ -33,6 +33,8 @@ public final class SmartTomcatLauncherTest {
         testDetectOpenIdeaJdks();
         testChildTomcatCommandAddOpensByJdkVersion();
         testOpenIdeaModuleInlineAndAutoJdkResolution();
+        testUpstreamServerXmlContextLocalWorkSessionsExtraCpAndStartupUrl();
+        testTailLinesAndIncrementalCopy();
         System.out.println("All SmartTomcatLauncherTest assertions passed.");
     }
 
@@ -654,6 +656,13 @@ public final class SmartTomcatLauncherTest {
             assertEq(new File(jdk21Home, "bin/" + javaExeName).getAbsolutePath(), cmd21.get(0));
             assertTrue(cmd21.contains("--add-opens=java.base/java.lang=ALL-UNNAMED"));
 
+            Map<String, Object> debugSpec = new LinkedHashMap<String, Object>(spec);
+            debugSpec.put("debugChild", Boolean.TRUE);
+            List<String> debugCmd8 = SmartTomcatLauncher.buildChildTomcatCommand(debugSpec, prep, jdk8.getAbsolutePath());
+            assertTrue(debugCmd8.contains("-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=0"));
+            List<String> debugCmd21 = SmartTomcatLauncher.buildChildTomcatCommand(debugSpec, prep, jdk21Bundle.getAbsolutePath());
+            assertTrue(debugCmd21.contains("-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0"));
+
             File jdkNoReleaseFailingProbe = new File(tmp, "jdk-broken");
             new File(jdkNoReleaseFailingProbe, "bin").mkdirs();
             File brokenJava = new File(jdkNoReleaseFailingProbe, "bin/" + javaExeName);
@@ -720,6 +729,181 @@ public final class SmartTomcatLauncherTest {
             assertEq(jdk17.getCanonicalPath(), String.valueOf(autoResolved.get("home")));
             assertEq("project-auto", String.valueOf(autoResolved.get("source")));
             assertEq(Boolean.TRUE, autoResolved.get("isProjectDefault"));
+        } finally {
+            FileUtil.deleteRecursively(tmp);
+        }
+    }
+
+    private static void testUpstreamServerXmlContextLocalWorkSessionsExtraCpAndStartupUrl() throws Exception {
+        // 1) patchServerXml strips <Host><Context> and removes SSL connector + redirectPort when sslEnabled == false
+        String serverWithContextAndSsl = "<Server port=\"8005\" shutdown=\"SHUTDOWN\">"
+                + "<Service name=\"Catalina\">"
+                + "<Connector port=\"8080\" protocol=\"HTTP/1.1\" redirectPort=\"8443\"/>"
+                + "<Connector port=\"8443\" protocol=\"org.apache.coyote.http11.Http11NioProtocol\" SSLEnabled=\"true\"/>"
+                + "<Engine name=\"Catalina\" defaultHost=\"localhost\">"
+                + "<Host name=\"localhost\" appBase=\"webapps\">"
+                + "<Context path=\"/legacy\" docBase=\"/tmp/legacy\"/>"
+                + "</Host></Engine></Service></Server>";
+        String patchedNoSsl = TomcatXmlUtil.patchServerXml(
+                serverWithContextAndSsl,
+                8081,
+                8006,
+                false,
+                8009,
+                false,
+                8443,
+                "",
+                "",
+                "PKCS12",
+                10,
+                "UTF-8"
+        );
+        assertTrue(patchedNoSsl.contains("port=\"8081\""));
+        assertTrue(patchedNoSsl.contains("port=\"8006\""));
+        assertTrue(!patchedNoSsl.contains("/legacy"));
+        assertTrue(!patchedNoSsl.contains("SSLEnabled=\"true\""));
+        assertTrue(!patchedNoSsl.contains("redirectPort=\"8443\""));
+
+        File tmp = Files.createTempDirectory("smart-tomcat-upstream-parity-test").toFile();
+        try {
+            File tomcatHome = new File(tmp, "tomcat-home");
+            new File(tomcatHome, "bin").mkdirs();
+            new File(tomcatHome, "conf").mkdirs();
+            FileUtil.writeText(new File(tomcatHome, "bin/bootstrap.jar"), "stub");
+            FileUtil.writeText(new File(tomcatHome, "conf/server.xml"),
+                    "<Server port=\"8005\" shutdown=\"SHUTDOWN\"><Service name=\"Catalina\"><Connector port=\"8080\" protocol=\"HTTP/1.1\"/><Engine name=\"Catalina\"/></Service></Server>");
+            FileUtil.writeText(new File(tomcatHome, "conf/catalina.properties"), "default.prop=1\n");
+
+            File proj = new File(tmp, "shop-proj");
+            File deploy = new File(proj, "web-mod/src/main/webapp");
+            new File(deploy, "META-INF").mkdirs();
+            FileUtil.writeText(new File(deploy, "META-INF/context.xml"),
+                    "<Context><Parameter name=\"ctxSource\" value=\"base\"/></Context>");
+            FileUtil.writeText(new File(deploy, "META-INF/context_local.xml"),
+                    "<Context><Parameter name=\"ctxSource\" value=\"local\"/></Context>");
+
+            File base = new File(tmp, "isolated-base");
+            File extraDir = new File(proj, "libs-dir");
+            extraDir.mkdirs();
+
+            Map<String, Object> spec = new LinkedHashMap<String, Object>();
+            spec.put("tomcatHome", tomcatHome.getAbsolutePath());
+            spec.put("catalinaBase", base.getAbsolutePath());
+            spec.put("projectRoot", proj.getAbsolutePath());
+            spec.put("modulePath", "web-mod");
+            spec.put("deploymentDir", "web-mod/src/main/webapp");
+            spec.put("contextPath", "/shop");
+            spec.put("httpPort", Integer.valueOf(8080));
+            spec.put("adminPort", Integer.valueOf(8005));
+            spec.put("extraClasspath", Arrays.asList("libs-dir", "/abs/extra.jar"));
+
+            // 2) Empty .smarttomcat/<module>/conf triggers population (#141), and META-INF/context_local.xml wins
+            File projectConfDir = SmartTomcatLauncher.resolveProjectConfDir(proj.getAbsolutePath(), "web-mod");
+            assertTrue(projectConfDir != null);
+            projectConfDir.mkdirs();
+
+            SmartTomcatLauncher.PreparedConfig prep1 = SmartTomcatLauncher.prepareDocuments(spec, false);
+            assertTrue(prep1.contextXml.contains("value=\"local\""));
+            SmartTomcatLauncher.materializeCatalinaBase(spec, prep1);
+            assertTrue(new File(projectConfDir, "catalina.properties").isFile());
+
+            // 3) User edits .smarttomcat/<module>/conf/server.xml -> preserved on subsequent launch
+            FileUtil.writeText(new File(projectConfDir, "server.xml"),
+                    "<Server port=\"8005\" shutdown=\"SHUTDOWN\"><Service name=\"Catalina\"><Connector port=\"8080\" protocol=\"HTTP/1.1\" maxThreads=\"300\"/><Engine name=\"Catalina\"/></Service></Server>");
+            SmartTomcatLauncher.PreparedConfig prep2 = SmartTomcatLauncher.prepareDocuments(spec, false);
+            assertTrue(prep2.serverXml.contains("maxThreads=\"300\""));
+
+            // 4) Work cleanup deletes compiled JSPs but preserves SESSIONS.ser
+            File sessionFile = new File(base, "work/Catalina/localhost/shop/SESSIONS.ser");
+            File classFile = new File(base, "work/Catalina/localhost/shop/org/apache/jsp/index_jsp.class");
+            sessionFile.getParentFile().mkdirs();
+            classFile.getParentFile().mkdirs();
+            FileUtil.writeText(sessionFile, "ser");
+            FileUtil.writeText(classFile, "cls");
+            SmartTomcatLauncher.materializeCatalinaBase(spec, prep2);
+            assertTrue(sessionFile.isFile());
+            assertTrue(!classFile.exists());
+
+            // 5) buildChildTomcatCommand appends extraClasspath entries to -cp
+            List<String> cmd = SmartTomcatLauncher.buildChildTomcatCommand(spec, prep2, "");
+            int cpIdx = cmd.indexOf("-cp");
+            assertTrue(cpIdx >= 0 && cpIdx + 1 < cmd.size());
+            String cpArg = cmd.get(cpIdx + 1);
+            assertTrue(cpArg.contains(extraDir.getAbsolutePath()));
+            assertTrue(cpArg.contains(new File("/abs/extra.jar").getAbsolutePath()));
+
+            // 6) StartupUrlTracker skips stackframes, parses ports, and omits :80/:443
+            SmartTomcatLauncher.StartupUrlTracker tracker =
+                    new SmartTomcatLauncher.StartupUrlTracker("/shop", 8080, true, 8443);
+            assertEq(0, tracker.onLine("\tat org.apache.catalina.startup.Catalina.start(Catalina.java:772)").size());
+            assertEq(0, tracker.onLine("Initializing ProtocolHandler [\"http-nio-80\"]").size());
+            assertEq(0, tracker.onLine("Initializing ProtocolHandler [\"https-jsse-nio-443\"]").size());
+            List<String> urls = tracker.onLine("Server startup in [123] milliseconds org.apache.catalina.startup.Catalina.start");
+            assertEq(Arrays.asList("http://localhost/shop/", "https://localhost/shop/"), urls);
+            assertEq(0, tracker.onLine("org.apache.catalina.startup.Catalina start").size());
+        } finally {
+            FileUtil.deleteRecursively(tmp);
+        }
+    }
+
+    private static void testTailLinesAndIncrementalCopy() throws Exception {
+        File tmp = Files.createTempDirectory("smart-tomcat-perf-io-test").toFile();
+        try {
+            File empty = new File(tmp, "empty.log");
+            FileUtil.writeText(empty, "");
+            assertEq("", SmartTomcatLauncher.readTailLines(empty, 50));
+
+            File trailing = new File(tmp, "trailing.log");
+            FileUtil.writeText(trailing, "a\nb\nc\n");
+            assertEq("c\n", SmartTomcatLauncher.readTailLines(trailing, 2));
+
+            File noTrailing = new File(tmp, "notrailing.log");
+            FileUtil.writeText(noTrailing, "a\nb\nc");
+            assertEq("b\nc", SmartTomcatLauncher.readTailLines(noTrailing, 2));
+
+            File crlf = new File(tmp, "crlf.log");
+            FileUtil.writeText(crlf, "a\r\nb\r\nc\r\n");
+            assertEq("c\n", SmartTomcatLauncher.readTailLines(crlf, 2));
+
+            File bigLog = new File(tmp, "big.log");
+            StringBuilder big = new StringBuilder();
+            for (int i = 0; i < 5000; i++) {
+                big.append("line-").append(i).append("-payload-0123456789abcdef0123456789\n");
+            }
+            FileUtil.writeText(bigLog, big.toString());
+            assertTrue(bigLog.length() > 150000L);
+            StringBuilder expectedTail = new StringBuilder();
+            for (int i = 4951; i < 5000; i++) {
+                expectedTail.append("line-").append(i).append("-payload-0123456789abcdef0123456789\n");
+            }
+            assertEq(expectedTail.toString(), SmartTomcatLauncher.readTailLines(bigLog, 50));
+
+            // Incremental copyDirectory & writeTextIfChanged
+            File srcDir = new File(tmp, "src-dir");
+            File dstDir = new File(tmp, "dst-dir");
+            srcDir.mkdirs();
+            File srcFile = new File(srcDir, "app.properties");
+            FileUtil.writeText(srcFile, "ab");
+            FileUtil.copyDirectory(srcDir, dstDir);
+            File dstFile = new File(dstDir, "app.properties");
+            assertEq("ab", FileUtil.readText(dstFile));
+
+            // Mutate dst content while keeping identical length & mtime: second copy must skip
+            long mtime = srcFile.lastModified();
+            FileUtil.writeText(dstFile, "XX");
+            dstFile.setLastModified(mtime);
+            FileUtil.copyDirectory(srcDir, dstDir);
+            assertEq("XX", FileUtil.readText(dstFile));
+
+            // Change src content/length: copy must update dst
+            FileUtil.writeText(srcFile, "abc");
+            FileUtil.copyDirectory(srcDir, dstDir);
+            assertEq("abc", FileUtil.readText(dstFile));
+
+            File xmlFile = new File(tmp, "conf/server.xml");
+            assertTrue(FileUtil.writeTextIfChanged(xmlFile, "<Server/>"));
+            assertTrue(!FileUtil.writeTextIfChanged(xmlFile, "<Server/>"));
+            assertTrue(FileUtil.writeTextIfChanged(xmlFile, "<Server port=\"8006\"/>"));
         } finally {
             FileUtil.deleteRecursively(tmp);
         }

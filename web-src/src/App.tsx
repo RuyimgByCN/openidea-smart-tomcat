@@ -1,19 +1,24 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { applyHostTheme, bridge } from "./bridge";
 import { ConfigEditor } from "./components/ConfigEditor";
-import { LogsTab } from "./components/LogsTab";
-import { PreviewTab } from "./components/PreviewTab";
 import { ProjectSwitcher } from "./components/ProjectSwitcher";
-import { ServersTab } from "./components/ServersTab";
 import { detectUiLocale, getMessages } from "./i18n";
 import {
-  DEMO_SNAPSHOT,
+  EMPTY_SNAPSHOT,
   type ConfigPreview,
   type LogsResult,
   type SmartTomcatConfig,
   type TabKey,
   type UiSnapshot,
 } from "./types";
+
+const LogsTab = lazy(() => import("./components/LogsTab").then((m) => ({ default: m.LogsTab })));
+const PreviewTab = lazy(() =>
+  import("./components/PreviewTab").then((m) => ({ default: m.PreviewTab })),
+);
+const ServersTab = lazy(() =>
+  import("./components/ServersTab").then((m) => ({ default: m.ServersTab })),
+);
 
 function parseTab(raw?: string): TabKey {
   if (raw === "servers" || raw === "preview" || raw === "logs") {
@@ -23,12 +28,10 @@ function parseTab(raw?: string): TabKey {
 }
 
 export function App() {
-  const [snapshot, setSnapshot] = useState<UiSnapshot>(DEMO_SNAPSHOT);
+  const [snapshot, setSnapshot] = useState<UiSnapshot>(EMPTY_SNAPSHOT);
   const [locale, setLocale] = useState(() => detectUiLocale());
   const [tab, setTab] = useState<TabKey>("config");
-  const [selectedConfigId, setSelectedConfigId] = useState<string>(
-    DEMO_SNAPSHOT.configs[0]?.id ?? "",
-  );
+  const [selectedConfigId, setSelectedConfigId] = useState<string>("");
   const [livePreviews, setLivePreviews] = useState<Record<string, ConfigPreview>>({});
   const [logsByConfig, setLogsByConfig] = useState<Record<string, LogsResult>>({});
   const [busy, setBusy] = useState(false);
@@ -236,6 +239,23 @@ export function App() {
     return res?.path ?? null;
   };
 
+  const handleBrowseFile = async (
+    title: string,
+    extensions: string[],
+    filterName: string,
+    relative: boolean,
+  ): Promise<string | null> => {
+    const res = await runRpc(() =>
+      bridge.rpc<{ path: string | null }>("browseFile", {
+        title,
+        extensions,
+        filterName,
+        relative,
+      }),
+    );
+    return res?.path ?? null;
+  };
+
   const handleDetectServers = async () => {
     const next = await runRpc(() => bridge.rpc<UiSnapshot>("detectServers"));
     if (next) applySnapshot(next);
@@ -408,45 +428,52 @@ export function App() {
                 onBuildModule={handleBuildModule}
                 onOpenBrowser={handleOpenBrowser}
                 onBrowseDir={handleBrowseDir}
+                onBrowseFile={handleBrowseFile}
                 onRefreshJdks={handleRefreshJdks}
                 onGoToServers={() => setTab("servers")}
               />
             ) : null}
 
             {tab === "servers" ? (
-              <ServersTab
-                t={t}
-                servers={snapshot.servers}
-                busy={busy}
-                onDetectServers={handleDetectServers}
-                onAddServer={handleAddServer}
-                onSetDefault={handleSetDefaultServer}
-                onDeleteServer={handleDeleteServer}
-              />
+              <Suspense fallback={null}>
+                <ServersTab
+                  t={t}
+                  servers={snapshot.servers}
+                  busy={busy}
+                  onDetectServers={handleDetectServers}
+                  onAddServer={handleAddServer}
+                  onSetDefault={handleSetDefaultServer}
+                  onDeleteServer={handleDeleteServer}
+                />
+              </Suspense>
             ) : null}
 
             {tab === "preview" ? (
-              <PreviewTab
-                t={t}
-                config={activeConfig}
-                preview={activePreview}
-                busy={busy}
-                onRefreshPreview={handleRefreshPreview}
-                onCleanCache={handleCleanCache}
-                onOpenConfigFile={handleOpenConfigFile}
-                onCopyText={handleCopyText}
-              />
+              <Suspense fallback={null}>
+                <PreviewTab
+                  t={t}
+                  config={activeConfig}
+                  preview={activePreview}
+                  busy={busy}
+                  onRefreshPreview={handleRefreshPreview}
+                  onCleanCache={handleCleanCache}
+                  onOpenConfigFile={handleOpenConfigFile}
+                  onCopyText={handleCopyText}
+                />
+              </Suspense>
             ) : null}
 
             {tab === "logs" ? (
-              <LogsTab
-                t={t}
-                config={activeConfig}
-                logs={activeLogs}
-                busy={busy}
-                onReadLogs={handleReadLogs}
-                onCopyText={handleCopyText}
-              />
+              <Suspense fallback={null}>
+                <LogsTab
+                  t={t}
+                  config={activeConfig}
+                  logs={activeLogs}
+                  busy={busy}
+                  onReadLogs={handleReadLogs}
+                  onCopyText={handleCopyText}
+                />
+              </Suspense>
             ) : null}
           </main>
         </div>

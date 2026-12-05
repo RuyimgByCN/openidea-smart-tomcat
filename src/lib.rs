@@ -30,12 +30,12 @@ use openidea_plugin::details::{Details, Tab};
 use openidea_plugin::language_features::{Document as LangDoc, GutterAction, LanguageFeatures};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    Context, Debugger, Error, Event, EventKind, Invocation, LaunchConfigurations,
-    NotificationLevel, PickItem, Plugin, PluginLaunchConfiguration, PluginRunConfiguration,
-    Project, host, register_plugin,
+    Context, Debugger, Error, Event, EventKind, FileDialog, FileFilter, Invocation,
+    LaunchConfigurations, NotificationLevel, PickItem, Plugin, PluginLaunchConfiguration,
+    PluginRunConfiguration, Project, host, register_plugin,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const STORAGE_SERVERS_KEY: &str = "smartTomcat.servers.v1";
 const STORAGE_CONFIGS_KEY: &str = "smartTomcat.configs.v1";
@@ -54,6 +54,7 @@ pub struct SmartTomcatPlugin {
     logs_cache: BTreeMap<String, String>,
     detected_jdks: Vec<DetectedJdk>,
     jdks_loaded_root: Option<String>,
+    active_views: BTreeSet<String>,
     console_highlight_override: Option<bool>,
     pending_panel_action: Option<Value>,
     last_project_root: Option<String>,
@@ -76,6 +77,43 @@ fn is_zh_locale(locale: &str) -> bool {
 
 fn is_zh() -> bool {
     is_zh_locale(&effective_locale())
+}
+
+fn settings_event_may_affect_jdks(data: &str) -> bool {
+    const NON_JDK_SETTINGS: &[&str] = &[
+        "consoleHighlighting",
+        "defaultHttpPort",
+        "defaultAdminPort",
+        "defaultVmOptions",
+        "autoOpenBrowser",
+        "defaultBeforeLaunchBuild",
+        "defaultAllowLinking",
+        "defaultCacheMaxSize",
+        "disableRunConfigurationProducer",
+        "language",
+        "autoDetectWebapps",
+    ];
+    let Ok(val) = serde_json::from_str::<Value>(data) else {
+        return true;
+    };
+    let Some(obj) = val.as_object() else {
+        return true;
+    };
+    let mut keys: Vec<&str> = Vec::new();
+    if let Some(arr) = obj.get("keys").and_then(Value::as_array) {
+        keys.extend(arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()));
+    } else if let Some(single) = obj.get("key").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        keys.push(single);
+    } else if !obj.is_empty() {
+        keys.extend(obj.keys().map(String::as_str));
+    }
+    if keys.is_empty() {
+        return true;
+    }
+    !keys.into_iter().all(|k| {
+        let leaf = k.rsplit('.').next().unwrap_or(k);
+        NON_JDK_SETTINGS.contains(&leaf)
+    })
 }
 
 impl SmartTomcatPlugin {
@@ -253,16 +291,35 @@ impl SmartTomcatPlugin {
         self.push_snapshot_to_webview(&active_root);
     }
 
-    fn push_snapshot_to_webview(&self, root: &str) {
-        let snapshot = self.build_snapshot_json(root);
-        let msg = json!({
-            "op": "snapshot",
-            "locale": effective_locale(),
-            "snapshot": snapshot,
-        })
-        .to_string();
-        let _ = host::post_view_message("smart-tomcat", &msg);
-        let _ = host::post_view_message("tomcat-run", &msg);
+    fn push_snapshot_to_webview(&mut self, root: &str) {
+        if self.active_views.is_empty() {
+            return;
+        }
+        let locale = effective_locale();
+        if self.active_views.contains("smart-tomcat") {
+            let snapshot = self.build_snapshot_json(root, true);
+            let msg = json!({
+                "op": "snapshot",
+                "locale": locale,
+                "snapshot": snapshot,
+            })
+            .to_string();
+            if host::post_view_message("smart-tomcat", &msg).is_err() {
+                self.active_views.remove("smart-tomcat");
+            }
+        }
+        if self.active_views.contains("tomcat-run") {
+            let snapshot = self.build_snapshot_json(root, false);
+            let msg = json!({
+                "op": "snapshot",
+                "locale": locale,
+                "snapshot": snapshot,
+            })
+            .to_string();
+            if host::post_view_message("tomcat-run", &msg).is_err() {
+                self.active_views.remove("tomcat-run");
+            }
+        }
     }
 
     fn open_webview_tab(&mut self, tab: &str, extra: Value, ctx: Option<&Invocation<'_>>) {
@@ -271,13 +328,14 @@ impl SmartTomcatPlugin {
             .ensure_scanned(ctx, false)
             .unwrap_or_else(|| self.current_project_root());
         self.ensure_jdks_detected(proj.as_ref(), &root, false);
+        self.active_views.insert("smart-tomcat".to_owned());
         let payload = json!({
             "tab": tab,
             "extra": extra,
         });
         self.pending_panel_action = Some(payload);
         let _ = host::reveal_view("smart-tomcat");
-        let snapshot = self.build_snapshot_json(&root);
+        let snapshot = self.build_snapshot_json(&root, true);
         let _ = host::post_view_message(
             "smart-tomcat",
             &json!({
@@ -291,61 +349,65 @@ impl SmartTomcatPlugin {
         );
     }
 
-    fn build_snapshot_json(&self, root: &str) -> Value {
+    fn build_snapshot_json(&self, root: &str, include_previews: bool) -> Value {
         let scan = self.scans.get(root).cloned().unwrap_or_else(|| ProjectScan {
             project_root: root.to_owned(),
             ..Default::default()
         });
         let configs = self.configs_for_root(root);
         let plugin_dir = host::fs::plugin_dir().unwrap_or_default();
-        let previews_with_fallback: BTreeMap<String, Value> = configs
-            .iter()
-            .map(|c| {
-                let server = self.servers.iter().find(|s| s.id == c.server_id);
-                let catalina_base = if plugin_dir.is_empty() {
-                    c.catalina_base.clone()
-                } else {
-                    effective_catalina_base(&plugin_dir, c, &c.project_root)
-                };
-                if let Some(p) = self.previews.get(&c.id) {
-                    (
-                        c.id.clone(),
-                        json!({
-                            "serverXml": p.server_xml,
-                            "contextXml": p.context_xml,
-                            "contextFileName": p.context_file_name,
-                            "catalinaBase": p.catalina_base,
-                            "classesDirs": p.classes_dirs,
-                            "jarFiles": p.jar_files,
-                            "missingArtifacts": p.missing_artifacts,
-                            "portsSummary": summarize_server_xml_ports(c),
-                        }),
-                    )
-                } else {
-                    let spec = self.build_launch_spec(
-                        c,
-                        server,
-                        &catalina_base,
-                        Vec::new(),
-                        &scan,
-                        false,
-                    );
-                    (
-                        c.id.clone(),
-                        json!({
-                            "serverXml": "",
-                            "contextXml": generate_context_xml_preview(&spec, &[], &[]),
-                            "contextFileName": crate::model::context_xml_filename(&c.context_path),
-                            "catalinaBase": catalina_base,
-                            "classesDirs": [],
-                            "jarFiles": [],
-                            "missingArtifacts": [],
-                            "portsSummary": summarize_server_xml_ports(c),
-                        }),
-                    )
-                }
-            })
-            .collect();
+        let previews_with_fallback: BTreeMap<String, Value> = if include_previews {
+            configs
+                .iter()
+                .map(|c| {
+                    let server = self.servers.iter().find(|s| s.id == c.server_id);
+                    let catalina_base = if plugin_dir.is_empty() {
+                        c.catalina_base.clone()
+                    } else {
+                        effective_catalina_base(&plugin_dir, c, &c.project_root)
+                    };
+                    if let Some(p) = self.previews.get(&c.id) {
+                        (
+                            c.id.clone(),
+                            json!({
+                                "serverXml": p.server_xml,
+                                "contextXml": p.context_xml,
+                                "contextFileName": p.context_file_name,
+                                "catalinaBase": p.catalina_base,
+                                "classesDirs": p.classes_dirs,
+                                "jarFiles": p.jar_files,
+                                "missingArtifacts": p.missing_artifacts,
+                                "portsSummary": summarize_server_xml_ports(c),
+                            }),
+                        )
+                    } else {
+                        let spec = self.build_launch_spec(
+                            c,
+                            server,
+                            &catalina_base,
+                            Vec::new(),
+                            &scan,
+                            false,
+                        );
+                        (
+                            c.id.clone(),
+                            json!({
+                                "serverXml": "",
+                                "contextXml": generate_context_xml_preview(&spec, &[], &[]),
+                                "contextFileName": crate::model::context_xml_filename(&c.context_path),
+                                "catalinaBase": catalina_base,
+                                "classesDirs": [],
+                                "jarFiles": [],
+                                "missingArtifacts": [],
+                                "portsSummary": summarize_server_xml_ports(c),
+                            }),
+                        )
+                    }
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
 
         json!({
             "projectRoot": root,
@@ -365,6 +427,8 @@ impl SmartTomcatPlugin {
                 "vmOptions": host::setting_string("defaultVmOptions").unwrap_or_else(|| "-Dfile.encoding=UTF-8".to_owned()),
                 "openBrowser": host::setting_bool("autoOpenBrowser").unwrap_or(false),
                 "beforeLaunchBuild": host::setting_string("defaultBeforeLaunchBuild").unwrap_or_else(|| "auto".to_owned()),
+                "allowLinking": host::setting_bool("defaultAllowLinking").unwrap_or(false),
+                "cacheMaxSize": host::setting_number("defaultCacheMaxSize").filter(|n| *n >= 0.0).map(|n| n as u32).unwrap_or(102400),
             }
         })
     }
@@ -452,6 +516,7 @@ impl SmartTomcatPlugin {
             env_vars: cfg.env_vars.clone(),
             pass_parent_envs: cfg.pass_parent_envs,
             apply_env_in_child,
+            debug_child: false,
             open_browser: cfg.open_browser,
             app_url: build_app_url(cfg),
             child_env_overrides,
@@ -559,6 +624,11 @@ impl SmartTomcatPlugin {
         let default_vm = host::setting_string("defaultVmOptions")
             .unwrap_or_else(|| "-Dfile.encoding=UTF-8".to_owned());
         let open_browser = host::setting_bool("autoOpenBrowser").unwrap_or(false);
+        let default_allow_linking = host::setting_bool("defaultAllowLinking").unwrap_or(false);
+        let default_cache_max_size = host::setting_number("defaultCacheMaxSize")
+            .filter(|n| *n >= 0.0)
+            .map(|n| n as u32)
+            .unwrap_or(102400);
         let before_launch = BeforeLaunchBuild::from_str_lossy(
             &host::setting_string("defaultBeforeLaunchBuild").unwrap_or_else(|| "auto".to_owned()),
         );
@@ -620,9 +690,9 @@ impl SmartTomcatPlugin {
             extra_classpath: Vec::new(),
             context_xml_path: String::new(),
             reloadable: true,
-            allow_linking: false,
+            allow_linking: default_allow_linking,
             caching_allowed: true,
-            cache_max_size: 102400,
+            cache_max_size: default_cache_max_size,
             open_browser,
             deploy_tomcat_apps: false,
             clean_work_dir: false,
@@ -681,6 +751,21 @@ impl SmartTomcatPlugin {
                 item.deployment_dir.clone()
             };
             let matched_webapp = find_webapp_for_path(&scan, &deploy_dir);
+            let module_path = if let Some(w) = matched_webapp {
+                w.module_path
+            } else if !item.module_hint.is_empty() {
+                let clean_hint = item.module_hint.trim_end_matches(".main").trim_end_matches(".test");
+                scan.module_paths
+                    .iter()
+                    .find(|m| {
+                        let base = m.rsplit(['/', '\\']).next().unwrap_or(m);
+                        m.as_str() == clean_hint || base == clean_hint || m.as_str() == item.module_hint
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| ".".to_owned())
+            } else {
+                ".".to_owned()
+            };
             let cfg = SmartTomcatConfig {
                 id: self.next_id("cfg"),
                 name: item.name,
@@ -688,9 +773,7 @@ impl SmartTomcatPlugin {
                 server_id,
                 catalina_base: item.catalina_base,
                 deployment_dir: deploy_dir,
-                module_path: matched_webapp
-                    .map(|w| w.module_path)
-                    .unwrap_or_else(|| ".".to_owned()),
+                module_path,
                 context_path: normalize_context_path(&item.context_path),
                 http_port: item.http_port.unwrap_or(8080),
                 admin_port: item.admin_port.unwrap_or(8005),
@@ -1016,6 +1099,11 @@ impl SmartTomcatPlugin {
         let default_vm = host::setting_string("defaultVmOptions")
             .unwrap_or_else(|| "-Dfile.encoding=UTF-8".to_owned());
         let default_open_browser = host::setting_bool("autoOpenBrowser").unwrap_or(false);
+        let default_allow_linking = host::setting_bool("defaultAllowLinking").unwrap_or(false);
+        let default_cache_max_size = host::setting_number("defaultCacheMaxSize")
+            .filter(|n| *n >= 0.0)
+            .map(|n| n as u32)
+            .unwrap_or(102400);
         let default_before_launch = BeforeLaunchBuild::from_str_lossy(
             &host::setting_string("defaultBeforeLaunchBuild").unwrap_or_else(|| "auto".to_owned()),
         );
@@ -1074,9 +1162,9 @@ impl SmartTomcatPlugin {
             extra_classpath: Vec::new(),
             context_xml_path: String::new(),
             reloadable: true,
-            allow_linking: false,
+            allow_linking: default_allow_linking,
             caching_allowed: true,
-            cache_max_size: 102400,
+            cache_max_size: default_cache_max_size,
             open_browser: default_open_browser,
             deploy_tomcat_apps: false,
             clean_work_dir: false,
@@ -1261,7 +1349,8 @@ impl SmartTomcatPlugin {
         }
 
         let (plugin_dir, launcher_jar) = ensure_launcher_jar()?;
-        let apply_env_in_child = !cfg.env_vars.is_empty() || !cfg.pass_parent_envs;
+        let (safe_pairs, child_env_overrides) = filter_safe_launch_env(&cfg.env_vars);
+        let apply_env_in_child = !cfg.pass_parent_envs || !child_env_overrides.is_empty();
         let (server, catalina_base, spec) =
             self.prepare_spec_for_config(&cfg, proj.as_ref(), &eff_root, apply_env_in_child)?;
         let spec_path = write_launch_spec(&plugin_dir, &spec)?;
@@ -1281,7 +1370,6 @@ impl SmartTomcatPlugin {
         };
         let stop_command =
             build_java_stop_command(&launcher_jar, cfg.admin_port, Some(wait_port), &catalina_base);
-        let (safe_pairs, _) = filter_safe_launch_env(&cfg.env_vars);
         let safe_env: BTreeMap<String, String> = safe_pairs.into_iter().collect();
 
         Ok(Some(
@@ -1354,6 +1442,7 @@ impl SmartTomcatPlugin {
         params: &Value,
         ctx: &Invocation<'_>,
     ) {
+        let include_previews = view_id == "smart-tomcat";
         let res: Result<Value, String> = match method {
             "getSnapshot" => {
                 let proj = self.resolve_project(Some(ctx));
@@ -1361,7 +1450,7 @@ impl SmartTomcatPlugin {
                     .ensure_scanned(Some(ctx), false)
                     .unwrap_or_else(|| self.current_project_root());
                 self.ensure_jdks_detected(proj.as_ref(), &root, false);
-                Ok(self.build_snapshot_json(&root))
+                Ok(self.build_snapshot_json(&root, include_previews))
             }
             "refreshAll" => {
                 let proj = self.resolve_project(Some(ctx));
@@ -1370,7 +1459,7 @@ impl SmartTomcatPlugin {
                     .unwrap_or_else(|| self.current_project_root());
                 self.ensure_jdks_detected(proj.as_ref(), &root, true);
                 self.sync_ui_surfaces(Some(&root));
-                Ok(self.build_snapshot_json(&root))
+                Ok(self.build_snapshot_json(&root, include_previews))
             }
             "detectJdks" => {
                 let proj = self.resolve_project(Some(ctx));
@@ -1389,7 +1478,7 @@ impl SmartTomcatPlugin {
                         self.jdks_loaded_root = Some(root.clone());
                         Ok(json!({
                             "jdks": jdks,
-                            "snapshot": self.build_snapshot_json(&root)
+                            "snapshot": self.build_snapshot_json(&root, include_previews)
                         }))
                     }
                     Err(e) => Err(e.to_string()),
@@ -1407,7 +1496,7 @@ impl SmartTomcatPlugin {
                             .and_then(|p| p.root().ok())
                             .unwrap_or_else(|| self.current_project_root());
                         self.sync_ui_surfaces(Some(&root));
-                        Ok(self.build_snapshot_json(&root))
+                        Ok(self.build_snapshot_json(&root, include_previews))
                     }
                     Err(e) => Err(e.to_string()),
                 }
@@ -1437,7 +1526,7 @@ impl SmartTomcatPlugin {
                             .and_then(|p| p.root().ok())
                             .unwrap_or_else(|| self.current_project_root());
                         self.sync_ui_surfaces(Some(&root));
-                        Ok(json!({ "server": srv, "snapshot": self.build_snapshot_json(&root) }))
+                        Ok(json!({ "server": srv, "snapshot": self.build_snapshot_json(&root, include_previews) }))
                     }
                     Err(e) => Err(e),
                 }
@@ -1451,7 +1540,7 @@ impl SmartTomcatPlugin {
                     self.persist_servers();
                     let root = self.current_project_root();
                     self.sync_ui_surfaces(Some(&root));
-                    Ok(self.build_snapshot_json(&root))
+                    Ok(self.build_snapshot_json(&root, include_previews))
                 } else {
                     Err("Server not found".into())
                 }
@@ -1465,7 +1554,7 @@ impl SmartTomcatPlugin {
                 self.persist_servers();
                 let root = self.current_project_root();
                 self.sync_ui_surfaces(Some(&root));
-                Ok(self.build_snapshot_json(&root))
+                Ok(self.build_snapshot_json(&root, include_previews))
             }
             "createConfig" => {
                 let root = self
@@ -1474,7 +1563,7 @@ impl SmartTomcatPlugin {
                 let hint = params.get("deploymentDir").and_then(Value::as_str);
                 let cfg = self.create_default_config_for_root(&root, hint);
                 self.sync_ui_surfaces(Some(&root));
-                Ok(json!({ "config": cfg, "snapshot": self.build_snapshot_json(&root) }))
+                Ok(json!({ "config": cfg, "snapshot": self.build_snapshot_json(&root, include_previews) }))
             }
             "importIdeaConfigs" => {
                 let proj = self.resolve_project(Some(ctx));
@@ -1486,7 +1575,7 @@ impl SmartTomcatPlugin {
                     .map(|p| self.import_idea_configs_for_project(p, &root))
                     .unwrap_or(0);
                 self.sync_ui_surfaces(Some(&root));
-                Ok(json!({ "imported": imported, "snapshot": self.build_snapshot_json(&root) }))
+                Ok(json!({ "imported": imported, "snapshot": self.build_snapshot_json(&root, include_previews) }))
             }
             "saveConfig" => {
                 match serde_json::from_value::<SmartTomcatConfig>(
@@ -1550,7 +1639,7 @@ impl SmartTomcatPlugin {
                                 self.persist_configs();
                                 let root = incoming.project_root.clone();
                                 self.sync_ui_surfaces(Some(&root));
-                                Ok(json!({ "config": incoming, "snapshot": self.build_snapshot_json(&root) }))
+                                Ok(json!({ "config": incoming, "snapshot": self.build_snapshot_json(&root, include_previews) }))
                             }
                         }
                     }
@@ -1564,7 +1653,7 @@ impl SmartTomcatPlugin {
                 self.persist_configs();
                 let root = self.current_project_root();
                 self.sync_ui_surfaces(Some(&root));
-                Ok(self.build_snapshot_json(&root))
+                Ok(self.build_snapshot_json(&root, include_previews))
             }
             "duplicateConfig" => {
                 let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
@@ -1603,7 +1692,7 @@ impl SmartTomcatPlugin {
                     self.persist_configs();
                     let root = copy.project_root.clone();
                     self.sync_ui_surfaces(Some(&root));
-                    Ok(json!({ "config": copy, "snapshot": self.build_snapshot_json(&root) }))
+                    Ok(json!({ "config": copy, "snapshot": self.build_snapshot_json(&root, include_previews) }))
                 } else {
                     Err("Configuration not found".into())
                 }
@@ -1647,7 +1736,7 @@ impl SmartTomcatPlugin {
                     .map(|op| {
                         json!({
                             "operationId": op,
-                            "snapshot": self.build_snapshot_json(&self.current_project_root())
+                            "snapshot": self.build_snapshot_json(&self.current_project_root(), include_previews)
                         })
                     })
                     .map_err(|e| e.to_string())
@@ -1660,7 +1749,7 @@ impl SmartTomcatPlugin {
                         Ok(()) => {
                             let root = self.current_project_root();
                             self.sync_ui_surfaces(Some(&root));
-                            Ok(self.build_snapshot_json(&root))
+                            Ok(self.build_snapshot_json(&root, include_previews))
                         }
                         Err(e) => Err(e.to_string()),
                     }
@@ -1674,7 +1763,7 @@ impl SmartTomcatPlugin {
                     .map(|op| {
                         json!({
                             "operationId": op,
-                            "snapshot": self.build_snapshot_json(&self.current_project_root())
+                            "snapshot": self.build_snapshot_json(&self.current_project_root(), include_previews)
                         })
                     })
                     .map_err(|e| e.to_string())
@@ -1857,6 +1946,65 @@ impl SmartTomcatPlugin {
                     Err("Configuration not found".into())
                 }
             }
+            "browseFile" => {
+                let title = params
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Select File");
+                let extensions: Vec<String> = params
+                    .get("extensions")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let filter_name = params
+                    .get("filterName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Files")
+                    .to_owned();
+                let filters = if extensions.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![FileFilter {
+                        name: filter_name,
+                        extensions,
+                    }]
+                };
+                let dialog = FileDialog {
+                    save: false,
+                    name: None,
+                    filters,
+                };
+                match host::pick_file(title, &dialog) {
+                    Ok(Some(path)) => {
+                        let root = self.current_project_root();
+                        let rel = if params.get("relative").and_then(Value::as_bool) == Some(true)
+                            && !root.is_empty()
+                        {
+                            relative_path(&root, &path)
+                        } else {
+                            path
+                        };
+                        Ok(json!({ "path": rel }))
+                    }
+                    Ok(None) => Ok(json!({ "path": Value::Null })),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            "openSettings" => {
+                host::open_settings(None)
+                    .map(|_| json!({ "opened": true }))
+                    .map_err(|e| e.to_string())
+            }
+            "openPermissions" => {
+                host::open_permissions()
+                    .map(|_| json!({ "opened": true }))
+                    .map_err(|e| e.to_string())
+            }
             "copyText" => {
                 let text = params.get("text").and_then(Value::as_str).unwrap_or("");
                 host::copy_to_clipboard(text)
@@ -1885,6 +2033,7 @@ impl Plugin for SmartTomcatPlugin {
             let _ = host::subscribe(EventKind::RunExited);
             let _ = host::subscribe(EventKind::TerminalExited);
             let _ = host::subscribe(EventKind::SettingsChanged);
+            let _ = host::subscribe(EventKind::ProjectClosed);
             let _ = host::subscribe(EventKind::FilesChanged);
         }
         self.sync_console_rules();
@@ -2091,9 +2240,28 @@ impl Plugin for SmartTomcatPlugin {
                 continue;
             }
             match event {
-                Event::Other { kind, .. } if kind == "settings-changed" => {
+                Event::ProjectClosed(closed_root) => {
+                    self.scans.remove(closed_root);
+                    if self.jdks_loaded_root.as_deref() == Some(closed_root.as_str()) {
+                        self.jdks_loaded_root = None;
+                    }
+                    if self.last_project_root.as_deref() == Some(closed_root.as_str()) {
+                        self.last_project_root = None;
+                    }
+                    if host::projects().map(|p| p.is_empty()).unwrap_or(true) {
+                        self.active_views.clear();
+                    }
+                    let before = self.sessions.len();
+                    self.sessions.retain(|s| s.project_root != *closed_root);
+                    if self.sessions.len() != before {
+                        sessions_dirty = true;
+                    }
+                }
+                Event::Other { kind, data } if kind == "settings-changed" => {
                     settings_dirty = true;
-                    jdk_files_dirty = true;
+                    if settings_event_may_affect_jdks(data) {
+                        jdk_files_dirty = true;
+                    }
                 }
                 Event::FilesChanged(batch) => {
                     files_dirty = true;
@@ -2131,6 +2299,9 @@ impl Plugin for SmartTomcatPlugin {
             }
         }
 
+        if jdk_files_dirty {
+            self.jdks_loaded_root = None;
+        }
         if settings_dirty {
             self.sync_console_rules();
         }
@@ -2143,7 +2314,7 @@ impl Plugin for SmartTomcatPlugin {
                 .as_ref()
                 .and_then(|p| p.root().ok())
                 .unwrap_or_else(|| self.current_project_root());
-            if jdk_files_dirty {
+            if jdk_files_dirty && !self.active_views.is_empty() {
                 self.ensure_jdks_detected(proj.as_ref(), &root, true);
             }
             self.sync_ui_surfaces(Some(&root));
@@ -2325,6 +2496,7 @@ impl Views for SmartTomcatPlugin {
                 if let ViewEvent::Message(raw) = event
                     && let Ok(msg) = serde_json::from_str::<Value>(&raw)
                 {
+                    self.active_views.insert(view.to_owned());
                     match msg.get("op").and_then(Value::as_str) {
                         Some("ready") => {
                             let proj = self.resolve_project(Some(ctx));
@@ -2337,7 +2509,8 @@ impl Views for SmartTomcatPlugin {
                             } else {
                                 None
                             };
-                            let snapshot = self.build_snapshot_json(&root);
+                            let snapshot =
+                                self.build_snapshot_json(&root, view == "smart-tomcat");
                             let init = json!({
                                 "op": "init",
                                 "locale": effective_locale(),
@@ -2394,6 +2567,9 @@ impl Details for SmartTomcatPlugin {
 
 impl LanguageFeatures for SmartTomcatPlugin {
     fn gutter_actions(&mut self, doc: &LangDoc) -> Vec<GutterAction> {
+        if host::setting_bool("disableRunConfigurationProducer").unwrap_or(false) {
+            return Vec::new();
+        }
         compute_gutter_actions(doc, is_zh())
     }
 }
@@ -3114,5 +3290,235 @@ mod tests {
         assert_eq!(plugin.detected_jdks.len(), 1);
         assert_eq!(plugin.detected_jdks[0].home, "/jdk/17");
         assert_eq!(plugin.detected_jdks[0].source, "project");
+    }
+
+    #[test]
+    fn lazy_jdk_invalidation_skips_subprocess_when_no_webview_active() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+        ]);
+        mock.set_project_root(Some("/tmp/lazy-jdk"));
+        mock.add_file("/tmp/lazy-jdk/pom.xml", "<project/>");
+
+        let detect_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let detect_calls_clone = std::sync::Arc::clone(&detect_calls);
+        mock.on_process("java", move |args, _| {
+            if args.windows(2).any(|w| w == ["--action", "detect-jdks"]) {
+                detect_calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "[]".to_owned(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = SmartTomcatPlugin::default();
+        plugin.jdks_loaded_root = Some("/tmp/lazy-jdk".to_owned());
+        let ctx = mock.context("ruyimg.smart-tomcat");
+        plugin.activate(&ctx).unwrap();
+
+        plugin.handle_events(
+            &[
+                Event::Other {
+                    kind: "settings-changed".to_owned(),
+                    data: "{}".to_owned(),
+                },
+                Event::FilesChanged(openidea_plugin::FilesChanged {
+                    project: Some("/tmp/lazy-jdk".to_owned()),
+                    generation: None,
+                    created: vec![],
+                    modified: vec!["/tmp/lazy-jdk/.java-version".to_owned()],
+                    removed: vec![],
+                }),
+            ],
+            &mock.invocation(),
+        );
+
+        assert_eq!(detect_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(plugin.jdks_loaded_root.is_none());
+    }
+
+    #[test]
+    fn non_jdk_settings_change_skips_jdk_redetect_even_with_active_view() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+        ]);
+        mock.set_project_root(Some("/tmp/non-jdk-setting"));
+        mock.add_file("/tmp/non-jdk-setting/pom.xml", "<project/>");
+
+        let detect_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let detect_calls_clone = std::sync::Arc::clone(&detect_calls);
+        mock.on_process("java", move |args, _| {
+            if args.windows(2).any(|w| w == ["--action", "detect-jdks"]) {
+                detect_calls_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: r#"[{"name":"Temurin 21","home":"/jdk/21","version":"21","majorVersion":21,"vendor":"Temurin","source":"openidea","isProjectDefault":true}]"#.to_owned(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = SmartTomcatPlugin::default();
+        let ctx = mock.context("ruyimg.smart-tomcat");
+        plugin.activate(&ctx).unwrap();
+
+        plugin
+            .handle(
+                "tomcat-run",
+                ViewEvent::Message(json!({ "op": "ready" }).to_string()),
+                &mock.invocation(),
+            )
+            .unwrap();
+        assert_eq!(detect_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "settings-changed".to_owned(),
+                data: r#"{"keys":["defaultHttpPort","consoleHighlighting"]}"#.to_owned(),
+            }],
+            &mock.invocation(),
+        );
+        assert_eq!(detect_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            plugin.jdks_loaded_root.as_deref(),
+            Some("/tmp/non-jdk-setting")
+        );
+    }
+
+    #[test]
+    fn tomcat_run_receives_lightweight_snapshot_without_previews() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+        ]);
+        mock.set_project_root(Some("/tmp/light-snap"));
+        mock.on_process("java", |_, _| {
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "[]".to_owned(),
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = SmartTomcatPlugin::default();
+        let ctx = mock.context("ruyimg.smart-tomcat");
+        plugin.activate(&ctx).unwrap();
+        let _ = plugin.create_default_config_for_root("/tmp/light-snap", None);
+
+        let snap_run = plugin.build_snapshot_json("/tmp/light-snap", false);
+        assert_eq!(
+            snap_run.get("previews").and_then(Value::as_object).map(|m| m.len()),
+            Some(0)
+        );
+        let snap_panel = plugin.build_snapshot_json("/tmp/light-snap", true);
+        assert_eq!(
+            snap_panel.get("previews").and_then(Value::as_object).map(|m| m.len()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn prepare_run_config_safe_env_uses_single_jvm_and_defaults_settings_work() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "process:java",
+        ]);
+        mock.set_project_root(Some("/tmp/single-jvm-env"));
+        mock.on_process("java", |args, _| {
+            if args.iter().any(|a| a == "-version") {
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: String::new(),
+                    stderr: "openjdk version \"21.0.5\"\n".to_owned(),
+                })
+            } else {
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: "[]".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        });
+
+        let mut plugin = SmartTomcatPlugin::default();
+        let ctx = mock.context("ruyimg.smart-tomcat");
+        plugin.activate(&ctx).unwrap();
+        plugin.servers.push(TomcatServer {
+            id: "srv-10".into(),
+            name: "Tomcat 10".into(),
+            tomcat_home: "/opt/tomcat10".into(),
+            version: "10.1.57".into(),
+            major_version: 10,
+            is_tomee: false,
+            default_http_port: 8080,
+            default_admin_port: 8005,
+            is_default: true,
+        });
+
+        let snap = json!({
+            "id": "plugin:ruyimg.smart-tomcat:tomcat-run:env-1",
+            "name": "Env Run",
+            "kind": "plugin:ruyimg.smart-tomcat:tomcat-run",
+            "typeId": "tomcat-run",
+            "projectRoot": "/tmp/single-jvm-env",
+            "params": {
+                "serverId": "srv-10",
+                "deploymentDir": "src/main/webapp",
+                "modulePath": ".",
+                "contextPath": "/",
+                "httpPort": "8080",
+                "adminPort": "8005",
+                "passParentEnvs": "true",
+                "envVars": r#"{"SPRING_PROFILES_ACTIVE":"dev"}"#
+            }
+        });
+        let reply = plugin
+            .run_command("prepare-run-config", &mock.invocation(), Some(&snap.to_string()))
+            .unwrap()
+            .unwrap();
+        let patch: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            patch.get("env").and_then(|e| e.get("SPRING_PROFILES_ACTIVE")).and_then(Value::as_str),
+            Some("dev")
+        );
+
+        let args: Vec<&str> = patch
+            .get("args")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let spec_idx = args.iter().position(|a| *a == "--spec").unwrap();
+        let spec_json: Value =
+            serde_json::from_str(&host::fs::read_file(args[spec_idx + 1]).unwrap()).unwrap();
+        assert_eq!(spec_json.get("applyEnvInChild").and_then(Value::as_bool), Some(false));
+
+        mock.set_setting("defaultAllowLinking", "true");
+        mock.set_setting("defaultCacheMaxSize", "51200");
+        let cfg_with_defaults = plugin.create_default_config_for_root("/tmp/single-jvm-env", None);
+        assert!(cfg_with_defaults.allow_linking);
+        assert_eq!(cfg_with_defaults.cache_max_size, 51200);
+
+        let web_xml_doc = LangDoc {
+            path: "/tmp/single-jvm-env/src/main/webapp/WEB-INF/web.xml".into(),
+            language: "xml".into(),
+            version: 1,
+            text: "<web-app version=\"5.0\"></web-app>".into(),
+        };
+        assert_eq!(plugin.gutter_actions(&web_xml_doc).len(), 2);
+        mock.set_setting("disableRunConfigurationProducer", "true");
+        assert!(plugin.gutter_actions(&web_xml_doc).is_empty());
     }
 }

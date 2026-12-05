@@ -406,6 +406,38 @@ pub fn parse_idea_smart_tomcat_xml(xml: &str, project_root: &str) -> Vec<Importe
     out
 }
 
+fn find_closing_option_tag(after_open_tag: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut idx = 0usize;
+    let bytes = after_open_tag.as_bytes();
+    while idx < bytes.len() {
+        let rest = &after_open_tag[idx..];
+        let next_open = rest.find("<option");
+        let next_close = rest.find("</option>");
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                let tag_after = &rest[o..];
+                let Some(end) = tag_after.find('>') else {
+                    return None;
+                };
+                if !tag_after[..=end].ends_with("/>") {
+                    depth += 1;
+                }
+                idx += o + end + 1;
+            }
+            (_, Some(c)) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx + c);
+                }
+                idx += c + "</option>".len();
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn parse_idea_options(body: &str, project_root: &str, out: &mut ImportedIdeaConfig) {
     let mut cur = body;
     while let Some(pos) = cur.find("<option") {
@@ -414,7 +446,54 @@ fn parse_idea_options(body: &str, project_root: &str, out: &mut ImportedIdeaConf
         let tag = &after[..=end];
         cur = &after[end + 1..];
         let Some(opt_name) = xml_attr(tag, "name") else { continue };
-        let Some(opt_val) = xml_attr(tag, "value") else { continue };
+        let opt_val = xml_attr(tag, "value");
+        if opt_val.is_none() && !tag.ends_with("/>") {
+            if let Some(close_idx) = find_closing_option_tag(cur) {
+                let inner = &cur[..close_idx];
+                if opt_name == "tomcatInfo" {
+                    let mut nested = inner;
+                    let mut info_path = String::new();
+                    let mut info_name = String::new();
+                    while let Some(npos) = nested.find("<option") {
+                        let nafter = &nested[npos..];
+                        let Some(nend) = nafter.find('>') else { break };
+                        let ntag = &nafter[..=nend];
+                        nested = &nafter[nend + 1..];
+                        if let (Some(k), Some(v)) = (xml_attr(ntag, "name"), xml_attr(ntag, "value")) {
+                            let val = expand_project_dir(&v, project_root);
+                            if k == "path" && !val.is_empty() {
+                                info_path = val;
+                            } else if k == "name" && !val.is_empty() {
+                                info_name = val;
+                            }
+                        }
+                    }
+                    if out.server_hint.is_empty() {
+                        out.server_hint = if !info_path.is_empty() {
+                            info_path
+                        } else {
+                            info_name
+                        };
+                    }
+                } else if opt_name == "envOptions" {
+                    let mut env_iter = inner;
+                    while let Some(epos) = env_iter.find("<entry") {
+                        let eafter = &env_iter[epos..];
+                        let Some(eend) = eafter.find('>') else { break };
+                        let etag = &eafter[..=eend];
+                        env_iter = &eafter[eend + 1..];
+                        if let (Some(k), Some(v)) = (xml_attr(etag, "key"), xml_attr(etag, "value"))
+                            && !k.trim().is_empty()
+                        {
+                            out.env_vars.insert(k, v);
+                        }
+                    }
+                }
+                cur = &cur[close_idx + "</option>".len()..];
+            }
+            continue;
+        }
+        let Some(opt_val) = opt_val else { continue };
         let expanded = expand_project_dir(&opt_val, project_root);
         match opt_name.as_str() {
             "tomcatInfo" | "serverName" | "serverPath" | "tomcatHome" => {
@@ -471,6 +550,19 @@ fn parse_idea_options(body: &str, project_root: &str, out: &mut ImportedIdeaConf
         && let Some(v) = extract_tag_text(body, "vm_options")
     {
         out.vm_options = v;
+    }
+
+    // Parse <module name="..." />
+    if out.module_hint.is_empty()
+        && let Some(pos) = body.find("<module")
+    {
+        let after = &body[pos..];
+        if let Some(end) = after.find('>')
+            && let Some(mod_name) = xml_attr(&after[..=end], "name")
+            && !mod_name.trim().is_empty()
+        {
+            out.module_hint = mod_name.trim().to_owned();
+        }
     }
 
     // Parse <env name="..." value="..." />
@@ -821,6 +913,45 @@ mod tests {
         assert_eq!(items[0].vm_options, "-Xmx1024m");
         assert!(!items[0].pass_parent_envs);
         assert_eq!(items[0].env_vars.get("SPRING_PROFILES_ACTIVE").map(String::as_str), Some("local"));
+
+        // Upstream XmlSerializer nested <TomcatInfo>, <map><entry/></map>, <module/>, <sslPort>
+        let upstream_xml = r#"
+        <component name="ProjectRunConfigurationManager">
+          <configuration default="false" name="Orders Tomcat" type="com.poratu.idea.plugins.tomcat" factoryName="Smart Tomcat">
+            <option name="tomcatInfo">
+              <TomcatInfo>
+                <option name="name" value="Tomcat 10.1.28" />
+                <option name="path" value="/opt/tomcat10" />
+              </TomcatInfo>
+            </option>
+            <option name="catalinaBase" value="$PROJECT_DIR$/.smarttomcat/orders" />
+            <option name="docBase" value="$PROJECT_DIR$/orders-web/src/main/webapp" />
+            <option name="contextPath" value="/orders" />
+            <option name="port" value="8080" />
+            <option name="sslPort" value="8443" />
+            <option name="adminPort" value="8005" />
+            <option name="envOptions">
+              <map>
+                <entry key="SPRING_PROFILES_ACTIVE" value="prod" />
+                <entry key="API_KEY" value="secret" />
+              </map>
+            </option>
+            <option name="extraClassPath" value="$PROJECT_DIR$/libs/a.jar:/opt/b.jar" />
+            <module name="orders-web" />
+          </configuration>
+        </component>
+        "#;
+        let parsed = parse_idea_smart_tomcat_xml(upstream_xml, "/proj");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].server_hint, "/opt/tomcat10");
+        assert_eq!(parsed[0].catalina_base, ".smarttomcat/orders");
+        assert_eq!(parsed[0].ssl_port, Some(8443));
+        assert_eq!(parsed[0].module_hint, "orders-web");
+        assert_eq!(
+            parsed[0].env_vars.get("SPRING_PROFILES_ACTIVE").map(String::as_str),
+            Some("prod")
+        );
+        assert_eq!(parsed[0].extra_classpath, vec!["libs/a.jar", "/opt/b.jar"]);
     }
 
     #[test]

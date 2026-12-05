@@ -216,6 +216,8 @@ pub struct LaunchSpec {
     #[serde(default)]
     pub apply_env_in_child: bool,
     #[serde(default)]
+    pub debug_child: bool,
+    #[serde(default)]
     pub open_browser: bool,
     #[serde(default)]
     pub app_url: String,
@@ -336,6 +338,7 @@ pub struct ImportedIdeaConfig {
     pub name: String,
     pub server_hint: String,
     pub deployment_dir: String,
+    pub module_hint: String,
     pub context_path: String,
     pub catalina_base: String,
     pub http_port: Option<u16>,

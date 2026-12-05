@@ -4,6 +4,9 @@ use openidea_plugin::language_features::{Document, GutterAction};
 pub fn compute_gutter_actions(doc: &Document, zh: bool) -> Vec<GutterAction> {
     let mut actions = Vec::new();
     let norm_path = doc.path.replace('\\', "/");
+    if norm_path.contains("/src/test/") || norm_path.starts_with("src/test/") {
+        return actions;
+    }
     let text = doc.text.strip_prefix('\u{feff}').unwrap_or(&doc.text);
 
     if norm_path.ends_with("/WEB-INF/web.xml") || norm_path == "WEB-INF/web.xml" {
@@ -38,6 +41,10 @@ pub fn compute_gutter_actions(doc: &Document, zh: bool) -> Vec<GutterAction> {
     }
 
     if doc.language == "java" || doc.language == "kotlin" {
+        // Align with upstream TomcatRunConfigurationProducer (#100): skip files defining a `main` entrypoint.
+        if text.contains("public static void main") || text.contains("fun main(") {
+            return actions;
+        }
         for (idx, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
@@ -104,5 +111,21 @@ mod tests {
         let servlet_actions = compute_gutter_actions(&servlet, true);
         assert_eq!(servlet_actions.len(), 2);
         assert_eq!(servlet_actions[0].line, 1);
+
+        let test_servlet = Document {
+            path: "/proj/src/test/java/DemoServletTest.java".into(),
+            language: "java".into(),
+            version: 1,
+            text: "@WebServlet(\"/test\")\npublic class DemoServletTest {}".into(),
+        };
+        assert!(compute_gutter_actions(&test_servlet, false).is_empty());
+
+        let main_app = Document {
+            path: "/proj/src/main/java/DemoApp.java".into(),
+            language: "java".into(),
+            version: 1,
+            text: "@WebServlet(\"/app\")\npublic class DemoApp { public static void main(String[] args) {} }".into(),
+        };
+        assert!(compute_gutter_actions(&main_app, false).is_empty());
     }
 }

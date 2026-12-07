@@ -1,3 +1,7 @@
+## 0.3.3
+- 基于 OpenIDEA `v0.1.58`（`engines.openidea = "^1.21"`）构建。
+- 新增运行/调试控制台本地访问 URL 可点击跳转（`host::set_console_links` -> `open-browser`）以及工具窗口运行实例数量实时角标（`host::set_view_badge`）。
+
 ## 0.3.2
 - 修复 `work`/`temp`/`logs` 清理逻辑（含祖先目录为符号链接的场景），禁止跟随符号链接并严格校验 `CATALINA_BASE` 真实路径边界，防止误删隔离目录外部文件。
 

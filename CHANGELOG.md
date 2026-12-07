@@ -1,3 +1,7 @@
+## 0.3.3
+- Built against OpenIDEA `v0.1.58` (`engines.openidea = "^1.21"`).
+- Added clickable local Tomcat URL links in Run/Debug Console output (`host::set_console_links` -> `open-browser`) and live running session badge (`host::set_view_badge` on `smart-tomcat`).
+
 ## 0.3.2
 - Fix work/temp/logs cleanup to refuse following symbolic links (including symlinked `work`, `Catalina`, or `localhost` ancestors) and enforce strict `CATALINA_BASE` real-path boundaries so external files are never deleted.
 

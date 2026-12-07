@@ -31,8 +31,8 @@ use openidea_plugin::details::{Details, Tab};
 use openidea_plugin::language_features::{Document as LangDoc, GutterAction, LanguageFeatures};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    Context, Debugger, Error, Event, EventKind, FileDialog, FileFilter, Invocation,
-    LaunchConfigurations, NotificationAction, NotificationLevel, PickItem, Plugin,
+    ConsoleLinkRule, Context, Debugger, Error, Event, EventKind, FileDialog, FileFilter,
+    Invocation, LaunchConfigurations, NotificationAction, NotificationLevel, PickItem, Plugin,
     PluginLaunchConfiguration, PluginRunConfiguration, Project, RunAnything, RunAnythingItem,
     RunConfigDraft, SubscriptionOptions, host, register_plugin,
 };
@@ -207,8 +207,17 @@ impl SmartTomcatPlugin {
     fn sync_console_rules(&self) {
         if self.is_console_highlighting_enabled() {
             let _ = host::set_console_rules(&smart_tomcat_console_rules());
+            let links = vec![
+                ConsoleLinkRule::new(
+                    r#"https?://(localhost|127\.0\.0\.1|\[::1\]):[0-9]{1,5}[^\s"'<>]*"#,
+                    "open-browser",
+                )
+                .tooltip("Open SmartTomcat URL in browser"),
+            ];
+            let _ = host::set_console_links(&links);
         } else {
             let _ = host::set_console_rules(&[]);
+            let _ = host::set_console_links(&[]);
         }
     }
 
@@ -301,6 +310,8 @@ impl SmartTomcatPlugin {
         let cfgs = self.configs_for_root(&active_root);
         let (item, menu) = build_status_bar(&cfgs, &self.sessions, is_zh());
         let _ = host::set_status_item_menu(STATUS_BAR_ID, &item, &menu);
+        let badge = (!self.sessions.is_empty()).then(|| self.sessions.len().to_string());
+        let _ = host::set_view_badge("smart-tomcat", badge.as_deref());
         host::refresh_view("smart-tomcat-services");
         self.push_snapshot_to_webview(&active_root);
     }
@@ -2266,6 +2277,7 @@ impl Plugin for SmartTomcatPlugin {
 
     fn deactivate(&mut self) {
         let _ = host::set_console_rules(&[]);
+        let _ = host::set_console_links(&[]);
     }
 
     fn run_command(
@@ -2371,6 +2383,14 @@ impl Plugin for SmartTomcatPlugin {
                 Ok(Some(op))
             }
             "open-browser" => {
+                if let Some(link_url) = arg
+                    .and_then(|a| serde_json::from_str::<Value>(a.trim()).ok())
+                    .and_then(|v| v.get("text").and_then(Value::as_str).map(str::trim).map(str::to_owned))
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                {
+                    host::open_url(&link_url)?;
+                    return Ok(Some(link_url));
+                }
                 let cfg_id = self.resolve_target_config_id(arg, ctx, true)?;
                 let cfg = self
                     .configs
@@ -4076,5 +4096,28 @@ mod tests {
             serde_json::from_str(&host::fs::read_file(args[spec_idx + 1]).unwrap()).unwrap();
         assert_eq!(spec_json.get("applyEnvInChild").and_then(Value::as_bool), Some(false));
         assert_eq!(spec_json.get("debugChild").and_then(Value::as_bool), Some(false));
+    }
+
+    #[test]
+    fn api_0158_console_links_and_view_badge_work() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+        ]);
+        mock.on_own_command("open-browser", |_| Ok(None));
+        let mut plugin = SmartTomcatPlugin::default();
+        plugin.activate(&mock.context("ruyimg.smart-tomcat")).unwrap();
+        assert!(!mock.console_links().is_empty());
+
+        let opened = plugin
+            .run_command(
+                "open-browser",
+                &mock.invocation(),
+                Some(r#"{"text":"http://localhost:8080/demo","line":"http://localhost:8080/demo"}"#),
+            )
+            .unwrap();
+        assert_eq!(opened.as_deref(), Some("http://localhost:8080/demo"));
     }
 }

@@ -1,12 +1,12 @@
 id = "ruyimg.smart-tomcat"
 name = "SmartTomcat"
-version = "0.3.2"
+version = "0.3.3"
 description = "IntelliJ IDEA-style SmartTomcat plugin for OpenIDEA: zero-WAR-packaging local Tomcat runner with virtual classpath & resources mounting, native Run/Debug Configurations, IDE SDK/artifact discovery, live Java Debug & HotSwap, Services tool window, console log tabs, and Run Anything."
 description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat"
 license = "Apache-2.0"
-change-notes = "0.3.2 — Security fix: refuse following directory symlinks and enforce strict CATALINA_BASE real-path boundary checks during work/temp/logs cleanup (plus native UI alignment, upstream SmartTomcat parity, and performance optimizations)."
+change-notes = "0.3.3 — Built for OpenIDEA v0.1.58 (API 1.21): adds clickable localhost/loopback console links (`host::set_console_links`) opening directly in the browser, live running-instance stripe badge (`host::set_view_badge`), plus all 0.3.2 CATALINA_BASE symlink-boundary security fixes."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat.svg"

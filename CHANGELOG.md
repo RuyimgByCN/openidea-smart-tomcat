@@ -1,3 +1,8 @@
+## 0.3.4 (OpenIDEA v0.1.60 / API 1.23)
+- Built against OpenIDEA `v0.1.60` (`engines.openidea = "^1.23"`).
+- Subscribed to `build-synced` (skipping failed syncs) and session-scoped `java-classes-redefined` HotSwap class-reload events.
+- Marked internal `prepare-run-config` with `hidden = true` and aligned dark-theme controls with `#9865` CSS tokens.
+
 ## 0.3.3
 - Built against OpenIDEA `v0.1.58` (`engines.openidea = "^1.21"`).
 - Added clickable local Tomcat URL links in Run/Debug Console output (`host::set_console_links` -> `open-browser`) and live running session badge (`host::set_view_badge` on `smart-tomcat`).

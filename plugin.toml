@@ -1,17 +1,17 @@
 id = "ruyimg.smart-tomcat"
 name = "SmartTomcat"
-version = "0.3.3"
+version = "0.3.4"
 description = "IntelliJ IDEA-style SmartTomcat plugin for OpenIDEA: zero-WAR-packaging local Tomcat runner with virtual classpath & resources mounting, native Run/Debug Configurations, IDE SDK/artifact discovery, live Java Debug & HotSwap, Services tool window, console log tabs, and Run Anything."
 description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat"
 license = "Apache-2.0"
-change-notes = "0.3.3 — Built for OpenIDEA v0.1.58 (API 1.21): adds clickable localhost/loopback console links (`host::set_console_links`) opening directly in the browser, live running-instance stripe badge (`host::set_view_badge`), plus all 0.3.2 CATALINA_BASE symlink-boundary security fixes."
+change-notes = "0.3.4 — OpenIDEA v0.1.60 (API 1.23): adds `build-synced` (skipping failed syncs) and session-scoped `java-classes-redefined` HotSwap refresh, marks `prepare-run-config` `hidden = true`, and aligns dark control tokens with `#9865`."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat.svg"
 icon-dark = "icons/tomcat_dark.svg"
-engines.openidea = "^1.21"
+engines.openidea = "^1.23"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:smart-tomcat",
@@ -24,6 +24,8 @@ activation = [
   "on-file:**/build.gradle.kts",
   "on-event:run-started",
   "on-event:run-exited",
+  "on-event:build-synced",
+  "on-event:java-classes-redefined",
   "on-event:settings-changed",
   "on-event:project-closed",
   "on-startup-finished",
@@ -232,6 +234,7 @@ category = "SmartTomcat"
 id = "prepare-run-config"
 title = "SmartTomcat: Prepare Run Configuration"
 category = "SmartTomcat"
+hidden = true
 
 [[contributes.commands]]
 id = "open-settings"

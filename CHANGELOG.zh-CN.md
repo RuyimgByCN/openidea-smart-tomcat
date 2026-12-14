@@ -1,3 +1,8 @@
+## 0.3.4（适配 OpenIDEA v0.1.60 / API 1.23）
+- 基于 OpenIDEA `v0.1.60`（`engines.openidea = "^1.23"`）构建。
+- 订阅 `build-synced`（失败同步跳过刷新）与按运行会话过滤的 `java-classes-redefined` 热替换事件。
+- 将内部命令 `prepare-run-config` 标记为 `hidden = true`，并对齐 `#9865` 暗色控件主题令牌。
+
 ## 0.3.3
 - 基于 OpenIDEA `v0.1.58`（`engines.openidea = "^1.21"`）构建。
 - 新增运行/调试控制台本地访问 URL 可点击跳转（`host::set_console_links` -> `open-browser`）以及工具窗口运行实例数量实时角标（`host::set_view_badge`）。

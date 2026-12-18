@@ -11,7 +11,7 @@ change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat.svg"
 icon-dark = "icons/tomcat_dark.svg"
-engines.openidea = "^1.23"
+engines.openidea = "^1.24"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:smart-tomcat",

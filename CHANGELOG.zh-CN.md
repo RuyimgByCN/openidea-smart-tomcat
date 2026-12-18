@@ -1,3 +1,8 @@
+## 0.3.5（适配 OpenIDEA v0.1.61 / API 1.24）
+- 基于 OpenIDEA `v0.1.61`（`engines.openidea = "^1.24"`）构建。
+- 在配置增删改或构建同步完成时通过 `host::refresh_run_configurations` 实时刷新动态运行配置。
+- 新增装订线 `pick_at` 多配置菜单与运行中会话一键重启/停止（支持多模块与根路径边界隔离），并新增 `smart-tomcat-webapp` WAR 新建项目生成器。
+
 ## 0.3.4（适配 OpenIDEA v0.1.60 / API 1.23）
 - 基于 OpenIDEA `v0.1.60`（`engines.openidea = "^1.23"`）构建。
 - 订阅 `build-synced`（失败同步跳过刷新）与按运行会话过滤的 `java-classes-redefined` 热替换事件。

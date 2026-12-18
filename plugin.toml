@@ -1,12 +1,12 @@
 id = "ruyimg.smart-tomcat"
 name = "SmartTomcat"
-version = "0.3.4"
+version = "0.3.5"
 description = "IntelliJ IDEA-style SmartTomcat plugin for OpenIDEA: zero-WAR-packaging local Tomcat runner with virtual classpath & resources mounting, native Run/Debug Configurations, IDE SDK/artifact discovery, live Java Debug & HotSwap, Services tool window, console log tabs, and Run Anything."
 description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat"
 license = "Apache-2.0"
-change-notes = "0.3.4 — OpenIDEA v0.1.60 (API 1.23): adds `build-synced` (skipping failed syncs) and session-scoped `java-classes-redefined` HotSwap refresh, marks `prepare-run-config` `hidden = true`, and aligns dark control tokens with `#9865`."
+change-notes = "0.3.5 — OpenIDEA v0.1.61 (API 1.24): refreshes dynamic run configurations via host::refresh_run_configurations, adds gutter pick_at multi-config menu and live restart/stop session actions, and contributes the SmartTomcat WAR project generator."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat.svg"

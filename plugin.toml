@@ -1,12 +1,12 @@
 id = "ruyimg.smart-tomcat"
 name = "SmartTomcat"
-version = "0.3.5"
+version = "0.3.6"
 description = "IntelliJ IDEA-style SmartTomcat plugin for OpenIDEA: zero-WAR-packaging local Tomcat runner with virtual classpath & resources mounting, native Run/Debug Configurations, IDE SDK/artifact discovery, live Java Debug & HotSwap, Services tool window, console log tabs, and Run Anything."
 description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat"
 license = "Apache-2.0"
-change-notes = "0.3.5 — OpenIDEA v0.1.61 (API 1.24): refreshes dynamic run configurations via host::refresh_run_configurations, adds gutter pick_at multi-config menu and live restart/stop session actions, and contributes the SmartTomcat WAR project generator."
+change-notes = "0.3.6 — Assign distinct OpenIDEA built-in icons (web, trash, eyedropper) to the runConsole.toolbar commands (open-browser, clean-cache, toggle-console-highlight) so toolbar buttons no longer repeat the plugin icon."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat.svg"
@@ -198,11 +198,13 @@ category = "SmartTomcat"
 [[contributes.commands]]
 id = "open-browser"
 title = "SmartTomcat: Open Application URL in Browser"
+icon = "web"
 category = "SmartTomcat"
 
 [[contributes.commands]]
 id = "clean-cache"
 title = "SmartTomcat: Clean Work & Temp Cache"
+icon = "trash"
 category = "SmartTomcat"
 
 [[contributes.commands]]
@@ -213,6 +215,7 @@ category = "SmartTomcat"
 [[contributes.commands]]
 id = "toggle-console-highlight"
 title = "SmartTomcat: Toggle Console Log Highlighting"
+icon = "eyedropper"
 category = "SmartTomcat"
 
 [[contributes.commands]]

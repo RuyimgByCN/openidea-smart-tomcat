@@ -1,7 +1,59 @@
 use openidea_plugin::language_features::{Document, GutterAction};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveGutterSession {
+    pub config_id: String,
+    pub config_name: String,
+}
+
+fn gutter_arg(path: &str, line: u32) -> String {
+    serde_json::json!({ "path": path, "line": line }).to_string()
+}
+
+fn append_live_session_actions(
+    actions: &mut Vec<GutterAction>,
+    line: u32,
+    zh: bool,
+    active: Option<&ActiveGutterSession>,
+) {
+    let Some(sess) = active else {
+        return;
+    };
+    actions.push(GutterAction {
+        line,
+        icon: Some("refresh".to_owned()),
+        tooltip: if zh {
+            format!("重启 {}", sess.config_name)
+        } else {
+            format!("Restart {}", sess.config_name)
+        },
+        command: "restart-config".to_owned(),
+        argument: Some(sess.config_id.clone()),
+    });
+    actions.push(GutterAction {
+        line,
+        icon: Some("stop".to_owned()),
+        tooltip: if zh {
+            format!("停止 {}", sess.config_name)
+        } else {
+            format!("Stop {}", sess.config_name)
+        },
+        command: "stop-config".to_owned(),
+        argument: Some(sess.config_id.clone()),
+    });
+}
+
 /// Provides Run & Debug SmartTomcat gutter icons in WEB-INF/web.xml and Java/Kotlin servlet entrypoints.
 pub fn compute_gutter_actions(doc: &Document, zh: bool) -> Vec<GutterAction> {
+    compute_gutter_actions_with_state(doc, zh, None)
+}
+
+/// Provides Run, Debug, and active Restart/Stop SmartTomcat gutter icons.
+pub fn compute_gutter_actions_with_state(
+    doc: &Document,
+    zh: bool,
+    active: Option<&ActiveGutterSession>,
+) -> Vec<GutterAction> {
     let mut actions = Vec::new();
     let norm_path = doc.path.replace('\\', "/");
     if norm_path.contains("/src/test/") || norm_path.starts_with("src/test/") {
@@ -12,8 +64,10 @@ pub fn compute_gutter_actions(doc: &Document, zh: bool) -> Vec<GutterAction> {
     if norm_path.ends_with("/WEB-INF/web.xml") || norm_path == "WEB-INF/web.xml" {
         for (idx, line) in text.lines().enumerate() {
             if line.contains("<web-app") {
+                let line_no = idx as u32;
+                let arg = gutter_arg(&doc.path, line_no);
                 actions.push(GutterAction {
-                    line: idx as u32,
+                    line: line_no,
                     icon: Some("run".to_owned()),
                     tooltip: if zh {
                         "使用 SmartTomcat 运行此 Web 应用".to_owned()
@@ -21,10 +75,10 @@ pub fn compute_gutter_actions(doc: &Document, zh: bool) -> Vec<GutterAction> {
                         "Run Webapp with SmartTomcat".to_owned()
                     },
                     command: "quick-run-here".to_owned(),
-                    argument: Some(doc.path.clone()),
+                    argument: Some(arg.clone()),
                 });
                 actions.push(GutterAction {
-                    line: idx as u32,
+                    line: line_no,
                     icon: Some("debug".to_owned()),
                     tooltip: if zh {
                         "使用 SmartTomcat 调试此 Web 应用".to_owned()
@@ -32,8 +86,9 @@ pub fn compute_gutter_actions(doc: &Document, zh: bool) -> Vec<GutterAction> {
                         "Debug Webapp with SmartTomcat".to_owned()
                     },
                     command: "quick-debug-here".to_owned(),
-                    argument: Some(doc.path.clone()),
+                    argument: Some(arg),
                 });
+                append_live_session_actions(&mut actions, line_no, zh, active);
                 break;
             }
         }
@@ -55,8 +110,10 @@ pub fn compute_gutter_actions(doc: &Document, zh: bool) -> Vec<GutterAction> {
                 || trimmed.contains("@WebListener")
                 || trimmed.contains("SpringBootServletInitializer")
             {
+                let line_no = idx as u32;
+                let arg = gutter_arg(&doc.path, line_no);
                 actions.push(GutterAction {
-                    line: idx as u32,
+                    line: line_no,
                     icon: Some("run".to_owned()),
                     tooltip: if zh {
                         "使用 SmartTomcat 运行所在 Web 模块".to_owned()
@@ -64,10 +121,10 @@ pub fn compute_gutter_actions(doc: &Document, zh: bool) -> Vec<GutterAction> {
                         "Run Web Module with SmartTomcat".to_owned()
                     },
                     command: "quick-run-here".to_owned(),
-                    argument: Some(doc.path.clone()),
+                    argument: Some(arg.clone()),
                 });
                 actions.push(GutterAction {
-                    line: idx as u32,
+                    line: line_no,
                     icon: Some("debug".to_owned()),
                     tooltip: if zh {
                         "使用 SmartTomcat 调试所在 Web 模块".to_owned()
@@ -75,8 +132,9 @@ pub fn compute_gutter_actions(doc: &Document, zh: bool) -> Vec<GutterAction> {
                         "Debug Web Module with SmartTomcat".to_owned()
                     },
                     command: "quick-debug-here".to_owned(),
-                    argument: Some(doc.path.clone()),
+                    argument: Some(arg),
                 });
+                append_live_session_actions(&mut actions, line_no, zh, active);
                 break;
             }
         }

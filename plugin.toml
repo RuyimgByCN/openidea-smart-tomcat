@@ -370,6 +370,9 @@ menu = "runConsole.toolbar"
 command = "toggle-console-highlight"
 when = "runConfigKind == plugin:ruyimg.smart-tomcat:tomcat-run || runConfigId == plugin:ruyimg.smart-tomcat:smart-tomcat-runner"
 
+[[contributes.projectGenerators]]
+path = "generators/smart-tomcat-webapp.toml"
+
 # --- Keymaps ---
 
 [[contributes.keymaps]]

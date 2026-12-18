@@ -1,0 +1,319 @@
+id = "smart-tomcat-webapp"
+name = "Java Webapp (SmartTomcat WAR)"
+group = "Java"
+icon = "icons/tomcat.svg"
+description = "A Maven or Gradle Java Web Application (WAR) ready to run with SmartTomcat."
+
+[[fields]]
+id = "build"
+label = "Build system:"
+type = "choice"
+segmented = true
+options = [{ value = "maven", label = "Maven" }, { value = "gradle", label = "Gradle" }]
+default = "maven"
+
+[[fields]]
+id = "jdk"
+label = "JDK:"
+type = "sdk"
+sdk = "jdk"
+
+[[fields]]
+id = "release"
+label = "Java version:"
+type = "choice"
+options = ["21", "17", "11"]
+default = "17"
+
+[[fields]]
+id = "servletApi"
+label = "Servlet API:"
+type = "choice"
+segmented = true
+options = [
+  { value = "jakarta", label = "Jakarta EE 10 (Tomcat 10.1+/11)" },
+  { value = "javax", label = "Java EE 8 (Tomcat 9)" },
+]
+default = "jakarta"
+
+[[fields]]
+id = "group"
+label = "Group:"
+type = "text"
+pattern = '^[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)*$'
+default = "com.example"
+
+[[fields]]
+id = "artifact"
+label = "Artifact:"
+type = "text"
+pattern = '^[A-Za-z0-9_.-]+$'
+default = "{{name|kebab}}"
+
+[[fields]]
+id = "package"
+label = "Package:"
+type = "text"
+pattern = '^[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)*$'
+default = "{{group}}.{{artifact|ident}}"
+
+[[fields]]
+id = "sample"
+label = "Add sample servlet & JSP"
+type = "checkbox"
+default = "true"
+
+[[files]]
+path = "pom.xml"
+when = { build = "maven", servletApi = "jakarta" }
+content = '''
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>{{group}}</groupId>
+    <artifactId>{{artifact}}</artifactId>
+    <version>1.0-SNAPSHOT</version>
+    <packaging>war</packaging>
+
+    <properties>
+        <maven.compiler.release>{{release}}</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>jakarta.servlet</groupId>
+            <artifactId>jakarta.servlet-api</artifactId>
+            <version>6.0.0</version>
+            <scope>provided</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <finalName>{{artifact}}</finalName>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-war-plugin</artifactId>
+                <version>3.4.0</version>
+            </plugin>
+        </plugins>
+    </build>
+</project>
+'''
+
+[[files]]
+path = "pom.xml"
+when = { build = "maven", servletApi = "javax" }
+content = '''
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>{{group}}</groupId>
+    <artifactId>{{artifact}}</artifactId>
+    <version>1.0-SNAPSHOT</version>
+    <packaging>war</packaging>
+
+    <properties>
+        <maven.compiler.release>{{release}}</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>javax.servlet</groupId>
+            <artifactId>javax.servlet-api</artifactId>
+            <version>4.0.1</version>
+            <scope>provided</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <finalName>{{artifact}}</finalName>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-war-plugin</artifactId>
+                <version>3.4.0</version>
+            </plugin>
+        </plugins>
+    </build>
+</project>
+'''
+
+[[files]]
+path = "build.gradle"
+when = { build = "gradle", servletApi = "jakarta" }
+content = '''
+plugins {
+    id 'java'
+    id 'war'
+}
+
+group = '{{group}}'
+version = '1.0-SNAPSHOT'
+
+repositories {
+    mavenCentral()
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of({{release}})
+    }
+}
+
+dependencies {
+    compileOnly 'jakarta.servlet:jakarta.servlet-api:6.0.0'
+}
+'''
+
+[[files]]
+path = "build.gradle"
+when = { build = "gradle", servletApi = "javax" }
+content = '''
+plugins {
+    id 'java'
+    id 'war'
+}
+
+group = '{{group}}'
+version = '1.0-SNAPSHOT'
+
+repositories {
+    mavenCentral()
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of({{release}})
+    }
+}
+
+dependencies {
+    compileOnly 'javax.servlet:javax.servlet-api:4.0.1'
+}
+'''
+
+[[files]]
+path = "settings.gradle"
+when = { build = "gradle" }
+content = '''
+rootProject.name = '{{artifact}}'
+'''
+
+[[files]]
+path = "src/main/webapp/WEB-INF/web.xml"
+when = { servletApi = "jakarta" }
+content = '''
+<?xml version="1.0" encoding="UTF-8"?>
+<web-app xmlns="https://jakarta.ee/xml/ns/jakartaee"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="https://jakarta.ee/xml/ns/jakartaee https://jakarta.ee/xml/ns/jakartaee/web-app_6_0.xsd"
+         version="6.0">
+    <display-name>{{artifact}}</display-name>
+    <welcome-file-list>
+        <welcome-file>index.jsp</welcome-file>
+    </welcome-file-list>
+</web-app>
+'''
+
+[[files]]
+path = "src/main/webapp/WEB-INF/web.xml"
+when = { servletApi = "javax" }
+content = '''
+<?xml version="1.0" encoding="UTF-8"?>
+<web-app xmlns="http://xmlns.jcp.org/xml/ns/javaee"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://xmlns.jcp.org/xml/ns/javaee http://xmlns.jcp.org/xml/ns/javaee/web-app_4_0.xsd"
+         version="4.0">
+    <display-name>{{artifact}}</display-name>
+    <welcome-file-list>
+        <welcome-file>index.jsp</welcome-file>
+    </welcome-file-list>
+</web-app>
+'''
+
+[[files]]
+path = "src/main/webapp/index.jsp"
+when = { sample = "true" }
+content = '''
+<%@ page contentType="text/html; charset=UTF-8" pageEncoding="UTF-8" %>
+<!DOCTYPE html>
+<html>
+<head>
+    <title>{{artifact}}</title>
+</head>
+<body>
+    <h1>{{artifact}}</h1>
+    <p><a href="hello">HelloServlet</a></p>
+</body>
+</html>
+'''
+
+[[files]]
+path = "src/main/java/{{package|path}}/HelloServlet.java"
+when = { sample = "true", servletApi = "jakarta" }
+content = '''
+package {{package}};
+
+import jakarta.servlet.annotation.WebServlet;
+import jakarta.servlet.http.HttpServlet;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
+import java.io.PrintWriter;
+
+@WebServlet(name = "helloServlet", value = "/hello")
+public class HelloServlet extends HttpServlet {
+    @Override
+    protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+        resp.setContentType("text/html;charset=UTF-8");
+        PrintWriter out = resp.getWriter();
+        out.println("<html><body><h1>Hello from SmartTomcat!</h1></body></html>");
+    }
+}
+'''
+
+[[files]]
+path = "src/main/java/{{package|path}}/HelloServlet.java"
+when = { sample = "true", servletApi = "javax" }
+content = '''
+package {{package}};
+
+import javax.servlet.annotation.WebServlet;
+import javax.servlet.http.HttpServlet;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import java.io.IOException;
+import java.io.PrintWriter;
+
+@WebServlet(name = "helloServlet", value = "/hello")
+public class HelloServlet extends HttpServlet {
+    @Override
+    protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+        resp.setContentType("text/html;charset=UTF-8");
+        PrintWriter out = resp.getWriter();
+        out.println("<html><body><h1>Hello from SmartTomcat!</h1></body></html>");
+    }
+}
+'''
+
+[[files]]
+path = ".gitignore"
+content = '''
+target/
+build/
+.gradle/
+*.class
+.idea/
+'''
+
+[settings.java]
+jdk = "{{jdk}}"

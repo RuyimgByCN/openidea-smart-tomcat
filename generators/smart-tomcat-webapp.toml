@@ -217,10 +217,10 @@ content = '''
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="https://jakarta.ee/xml/ns/jakartaee https://jakarta.ee/xml/ns/jakartaee/web-app_6_0.xsd"
          version="6.0">
-    <display-name>{{artifact}}</display-name>
+    <display-name>{{artifact}}</display-name>{{#if sample}}
     <welcome-file-list>
         <welcome-file>index.jsp</welcome-file>
-    </welcome-file-list>
+    </welcome-file-list>{{/if}}
 </web-app>
 '''
 
@@ -233,10 +233,10 @@ content = '''
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://xmlns.jcp.org/xml/ns/javaee http://xmlns.jcp.org/xml/ns/javaee/web-app_4_0.xsd"
          version="4.0">
-    <display-name>{{artifact}}</display-name>
+    <display-name>{{artifact}}</display-name>{{#if sample}}
     <welcome-file-list>
         <welcome-file>index.jsp</welcome-file>
-    </welcome-file-list>
+    </welcome-file-list>{{/if}}
 </web-app>
 '''
 

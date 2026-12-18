@@ -1629,17 +1629,26 @@ impl SmartTomcatPlugin {
         let norm_doc = doc_path.replace('\\', "/");
         for sess in &self.sessions {
             let root = sess.project_root.replace('\\', "/");
-            if !root.is_empty() && !norm_doc.starts_with(&root) {
+            let root_trimmed = root.trim_end_matches('/');
+            if !root_trimmed.is_empty()
+                && norm_doc != root_trimmed
+                && !norm_doc.starts_with(&format!("{root_trimmed}/"))
+            {
                 continue;
             }
-            if let Some(scan) = self.scans.get(&sess.project_root)
-                && let Some(w) = find_webapp_for_path(scan, doc_path)
-            {
-                if self
-                    .configs
-                    .iter()
-                    .any(|c| c.id == sess.config_id && c.deployment_dir == w.deployment_dir)
-                {
+            if let Some(scan) = self.scans.get(&sess.project_root) {
+                if let Some(w) = find_webapp_for_path(scan, doc_path) {
+                    if self
+                        .configs
+                        .iter()
+                        .any(|c| c.id == sess.config_id && c.deployment_dir == w.deployment_dir)
+                    {
+                        return Some(ActiveGutterSession {
+                            config_id: sess.config_id.clone(),
+                            config_name: sess.config_name.clone(),
+                        });
+                    }
+                } else if scan.webapps.len() <= 1 {
                     return Some(ActiveGutterSession {
                         config_id: sess.config_id.clone(),
                         config_name: sess.config_name.clone(),
@@ -1674,23 +1683,19 @@ impl SmartTomcatPlugin {
             .as_deref()
             .and_then(|p| find_webapp_for_path(&scan, p));
 
-        let mut matching: Vec<SmartTomcatConfig> = if let Some(w) = &target_webapp {
+        let matching: Vec<SmartTomcatConfig> = if let Some(w) = &target_webapp {
             self.configs
                 .iter()
                 .filter(|c| c.project_root == root && c.deployment_dir == w.deployment_dir)
                 .cloned()
                 .collect()
         } else {
-            Vec::new()
-        };
-        if matching.is_empty() {
-            matching = self
-                .configs
+            self.configs
                 .iter()
                 .filter(|c| c.project_root == root)
                 .cloned()
-                .collect();
-        }
+                .collect()
+        };
 
         let cfg_id = if matching.len() > 1 && launch_mode.is_some() {
             let zh = is_zh();
@@ -1726,7 +1731,9 @@ impl SmartTomcatPlugin {
             let chosen = if let Some(ref p) = pick_path {
                 match host::pick_at(title, p, pick_line, &items) {
                     Ok(v) => v,
-                    Err(_) => host::pick(title, &items)?,
+                    Err(Error::Cancelled) => return Ok(None),
+                    Err(Error::Invalid(_)) => host::pick(title, &items)?,
+                    Err(err) => return Err(err),
                 }
             } else {
                 host::pick(title, &items)?
@@ -4431,5 +4438,72 @@ mod tests {
         assert_eq!(mock.pick_at_calls().len(), 1);
         assert_eq!(mock.pick_at_calls()[0].path, web_xml);
         assert_eq!(mock.pick_at_calls()[0].line, 0);
+    }
+
+    #[test]
+    fn quick_here_and_gutter_session_respect_module_and_root_boundaries() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+        ]);
+        mock.set_project_root(Some("/tmp/app"));
+        mock.add_file(
+            "/tmp/app/mod-a/src/main/webapp/WEB-INF/web.xml",
+            "<web-app/>",
+        );
+        mock.add_file(
+            "/tmp/app/mod-b/src/main/webapp/WEB-INF/web.xml",
+            "<web-app/>",
+        );
+        mock.add_file("/tmp/app2/src/main/webapp/WEB-INF/web.xml", "<web-app/>");
+
+        let mut plugin = SmartTomcatPlugin::default();
+        plugin.activate(&mock.context("ruyimg.smart-tomcat")).unwrap();
+        let inv = mock.invocation();
+        plugin.ensure_scanned(Some(&inv), true);
+
+        let cfg_a = plugin.create_default_config_for_root(
+            "/tmp/app",
+            Some("/tmp/app/mod-a/src/main/webapp/WEB-INF/web.xml"),
+        );
+        plugin.configs = vec![cfg_a.clone()];
+        plugin.sessions.push(RunningSession {
+            operation_id: "op-a".into(),
+            config_id: cfg_a.id.clone(),
+            config_name: cfg_a.name.clone(),
+            project_root: "/tmp/app".into(),
+            http_port: cfg_a.http_port,
+            admin_port: cfg_a.admin_port,
+            ssl_enabled: false,
+            ssl_port: cfg_a.ssl_port,
+            context_path: cfg_a.context_path.clone(),
+            debug: false,
+            url: "http://localhost:8080/".into(),
+        });
+
+        // `/tmp/app2/...` must NOT match a running session from `/tmp/app`.
+        assert!(plugin
+            .active_gutter_session_for_path("/tmp/app2/src/main/webapp/WEB-INF/web.xml")
+            .is_none());
+        // Module B must NOT inherit Module A's running gutter session.
+        assert!(plugin
+            .active_gutter_session_for_path("/tmp/app/mod-b/src/main/webapp/WEB-INF/web.xml")
+            .is_none());
+
+        // `create-config-here` on Module B must create a new config for Module B instead of reusing Module A.
+        plugin
+            .run_command(
+                "create-config-here",
+                &inv,
+                Some("/tmp/app/mod-b/src/main/webapp/WEB-INF/web.xml"),
+            )
+            .unwrap();
+        assert_eq!(plugin.configs.len(), 2);
+        assert!(plugin
+            .configs
+            .iter()
+            .any(|c| c.deployment_dir.contains("mod-b")));
     }
 }

@@ -1,3 +1,4 @@
+use crate::launcher::{MIN_SCAN_BUDGET_MS, has_call_budget};
 use crate::model::{
     DependencyCoord, DetectedWebapp, ImportedIdeaConfig, ProjectScan, normalize_context_path,
 };
@@ -19,15 +20,32 @@ pub fn scan_project_webapps(project: &Project, auto_detect: bool) -> ProjectScan
     let mut has_maven = false;
     let mut has_gradle = false;
 
+    if !has_call_budget(MIN_SCAN_BUDGET_MS) {
+        return ProjectScan {
+            project_root: root,
+            project_name,
+            webapps: Vec::new(),
+            module_paths: module_paths.into_iter().collect(),
+            build_tool: "none".to_owned(),
+        };
+    }
+
     let pom_files = project.find_files("**/pom.xml", 128).unwrap_or_default();
-    let gradle_files = project.find_files("**/build.gradle*", 128).unwrap_or_default();
-    let web_xml_files = if auto_detect {
+    let gradle_files = if has_call_budget(MIN_SCAN_BUDGET_MS) {
+        project.find_files("**/build.gradle*", 128).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let web_xml_files = if auto_detect && has_call_budget(MIN_SCAN_BUDGET_MS) {
         project.find_files("**/WEB-INF/web.xml", 128).unwrap_or_default()
     } else {
         Vec::new()
     };
 
     for pom in &pom_files {
+        if !has_call_budget(MIN_SCAN_BUDGET_MS) {
+            break;
+        }
         has_maven = true;
         let mod_rel = module_dir_rel(&root, pom);
         module_paths.insert(mod_rel.clone());
@@ -84,6 +102,9 @@ pub fn scan_project_webapps(project: &Project, auto_detect: bool) -> ProjectScan
     }
 
     for gradle in &gradle_files {
+        if !has_call_budget(MIN_SCAN_BUDGET_MS) {
+            break;
+        }
         if !gradle.ends_with("build.gradle") && !gradle.ends_with("build.gradle.kts") {
             continue;
         }
@@ -185,7 +206,7 @@ pub fn scan_project_webapps(project: &Project, auto_detect: bool) -> ProjectScan
         module_paths: module_paths.into_iter().collect(),
         build_tool,
     };
-    if auto_detect {
+    if auto_detect && has_call_budget(MIN_SCAN_BUDGET_MS) {
         enrich_webapps_with_artifacts(project, &mut scan);
     }
     scan

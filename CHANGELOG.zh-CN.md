@@ -1,3 +1,8 @@
+## 0.3.7（适配 OpenIDEA API 1.26）
+- 升级至 OpenIDEA Plugin API 1.26（`engines.openidea = "^1.26"`）。
+- 接入跨调用分离式启动任务（`begin_detached_task`）并在收到 `task-cancelled` 时执行清理。
+- 为多模块扫描与外部命令执行增加 `call_budget` 预算保护。
+
 ## 0.3.5（适配 OpenIDEA v0.1.61 / API 1.24）
 - 基于 OpenIDEA `v0.1.61`（`engines.openidea = "^1.24"`）构建。
 - 在配置增删改或构建同步完成时通过 `host::refresh_run_configurations` 实时刷新动态运行配置。

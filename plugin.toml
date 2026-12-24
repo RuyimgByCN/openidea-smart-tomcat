@@ -1,17 +1,17 @@
 id = "ruyimg.smart-tomcat"
 name = "SmartTomcat"
-version = "0.3.6"
+version = "0.3.7"
 description = "IntelliJ IDEA-style SmartTomcat plugin for OpenIDEA: zero-WAR-packaging local Tomcat runner with virtual classpath & resources mounting, native Run/Debug Configurations, IDE SDK/artifact discovery, live Java Debug & HotSwap, Services tool window, console log tabs, and Run Anything."
 description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat"
 license = "Apache-2.0"
-change-notes = "0.3.6 — Assign distinct OpenIDEA built-in icons (web, trash, eyedropper) to the runConsole.toolbar commands (open-browser, clean-cache, toggle-console-highlight) so toolbar buttons no longer repeat the plugin icon."
+change-notes = "0.3.7 — Upgrade to OpenIDEA API 1.26: cross-call detached startup task (begin_detached_task) with task-cancelled cleanup, and call_budget guards for multi-module scanning & external commands."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat.svg"
 icon-dark = "icons/tomcat_dark.svg"
-engines.openidea = "^1.24"
+engines.openidea = "^1.26"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:smart-tomcat",

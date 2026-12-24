@@ -4,11 +4,35 @@ use crate::model::{
     sanitize_config_id, stable_hash_hex,
 };
 use openidea_plugin::host::{Command, ProcessOptions};
-use openidea_plugin::{Error, Project, host};
+use openidea_plugin::{CallBudget, Error, Project, host};
 
 pub static LAUNCHER_JAR: &[u8] = include_bytes!("../launcher/smart-tomcat-launcher.jar");
 const LAUNCHER_JAR_NAME: &str = concat!("smart-tomcat-launcher-", env!("CARGO_PKG_VERSION"), ".jar");
 const RUST_LOG_READ_MAX_BYTES: u64 = 4 * 1024 * 1024;
+pub const MIN_SCAN_BUDGET_MS: u32 = 300;
+pub const MIN_COMMAND_BUDGET_MS: u32 = 500;
+pub const MIN_BUILD_BUDGET_MS: u32 = 1000;
+
+pub fn remaining_budget_ms(budget: CallBudget) -> u32 {
+    match budget.answer_ms {
+        Some(answer) => answer.min(budget.interrupt_ms),
+        None => budget.interrupt_ms,
+    }
+}
+
+pub fn has_call_budget(min_ms: u32) -> bool {
+    remaining_budget_ms(host::call_budget()) >= min_ms
+}
+
+pub fn ensure_call_budget(min_ms: u32, operation: &str) -> Result<(), Error> {
+    let remaining = remaining_budget_ms(host::call_budget());
+    if remaining < min_ms {
+        return Err(Error::Failed(format!(
+            "Insufficient call budget ({remaining}ms remaining, need at least {min_ms}ms) to {operation}"
+        )));
+    }
+    Ok(())
+}
 
 pub fn join_host_path(dir: &str, name: &str) -> String {
     let sep = if is_windows_path(dir) { '\\' } else { '/' };
@@ -191,6 +215,9 @@ pub fn parse_java_major_version(output: &str) -> Option<u32> {
 }
 
 pub fn detect_java_major_version(project: Option<&Project>) -> Option<u32> {
+    if !has_call_budget(MIN_COMMAND_BUDGET_MS) {
+        return None;
+    }
     let cmd = Command::new("java").arg("-version");
     let out = host::run_command(&cmd, project, None).ok()?;
     if out.status != Some(0) {
@@ -302,6 +329,7 @@ pub fn build_java_boot_args(
 }
 
 pub fn probe_server(tomcat_home: &str, project: Option<&Project>) -> Result<ProbeResult, Error> {
+    ensure_call_budget(MIN_COMMAND_BUDGET_MS, "probe Tomcat server")?;
     let (_, jar_path) = ensure_launcher_jar()?;
     let cmd = Command::new("java")
         .arg("-cp")
@@ -321,6 +349,7 @@ pub fn probe_server(tomcat_home: &str, project: Option<&Project>) -> Result<Prob
 }
 
 pub fn detect_servers(project: Option<&Project>) -> Result<Vec<ProbeResult>, Error> {
+    ensure_call_budget(MIN_COMMAND_BUDGET_MS, "detect Tomcat servers")?;
     let (_, jar_path) = ensure_launcher_jar()?;
     let cmd = Command::new("java")
         .arg("-cp")
@@ -403,6 +432,13 @@ pub fn detect_jdks_with_options(
     let mut combined = project.map(detect_ide_jdks).unwrap_or_default();
     if !force_cli_scan && !combined.is_empty() {
         return Ok(combined);
+    }
+    if let Err(err) = ensure_call_budget(MIN_COMMAND_BUDGET_MS, "detect JDKs") {
+        return if !combined.is_empty() {
+            Ok(combined)
+        } else {
+            Err(err)
+        };
     }
     let (plugin_dir, jar_path) = ensure_launcher_jar()?;
     let mut cmd = Command::new("java")
@@ -502,6 +538,7 @@ pub fn build_java_stop_command(
 }
 
 pub fn resolve_classpath(spec: &LaunchSpec, project: Option<&Project>) -> Result<ClasspathResult, Error> {
+    ensure_call_budget(MIN_COMMAND_BUDGET_MS, "resolve classpath")?;
     let (plugin_dir, jar_path) = ensure_launcher_jar()?;
     let spec_path = write_launch_spec(&plugin_dir, spec)?;
     let cmd = Command::new("java")
@@ -522,6 +559,7 @@ pub fn resolve_classpath(spec: &LaunchSpec, project: Option<&Project>) -> Result
 }
 
 pub fn preview_config(spec: &LaunchSpec, project: Option<&Project>) -> Result<PreviewResult, Error> {
+    ensure_call_budget(MIN_COMMAND_BUDGET_MS, "preview Tomcat configuration")?;
     let (plugin_dir, jar_path) = ensure_launcher_jar()?;
     let spec_path = write_launch_spec(&plugin_dir, spec)?;
     let cmd = Command::new("java")
@@ -542,6 +580,7 @@ pub fn preview_config(spec: &LaunchSpec, project: Option<&Project>) -> Result<Pr
 }
 
 pub fn materialize_config(spec: &LaunchSpec, project: Option<&Project>) -> Result<MaterializeResult, Error> {
+    ensure_call_budget(MIN_COMMAND_BUDGET_MS, "materialize CATALINA_BASE")?;
     let (plugin_dir, jar_path) = ensure_launcher_jar()?;
     let spec_path = write_launch_spec(&plugin_dir, spec)?;
     let cmd = Command::new("java")
@@ -562,6 +601,7 @@ pub fn materialize_config(spec: &LaunchSpec, project: Option<&Project>) -> Resul
 }
 
 pub fn build_module(spec: &LaunchSpec, project: Option<&Project>) -> Result<BuildResult, Error> {
+    ensure_call_budget(MIN_BUILD_BUDGET_MS, "build module")?;
     let (plugin_dir, jar_path) = ensure_launcher_jar()?;
     let spec_path = write_launch_spec(&plugin_dir, spec)?;
     let cmd = Command::new("java")
@@ -595,6 +635,7 @@ pub fn stop_server(
     catalina_base: Option<&str>,
     project: Option<&Project>,
 ) -> Result<(), Error> {
+    ensure_call_budget(MIN_COMMAND_BUDGET_MS, "stop Tomcat server")?;
     let (_, jar_path) = ensure_launcher_jar()?;
     let mut cmd = Command::new("java")
         .arg("-cp")
@@ -619,6 +660,7 @@ pub fn stop_server(
 }
 
 pub fn clean_cache(catalina_base: &str, project: Option<&Project>) -> Result<(), Error> {
+    ensure_call_budget(MIN_COMMAND_BUDGET_MS, "clean Tomcat cache")?;
     let (_, jar_path) = ensure_launcher_jar()?;
     let cmd = Command::new("java")
         .arg("-cp")
@@ -742,6 +784,7 @@ pub fn read_logs(
     {
         return Ok(res);
     }
+    ensure_call_budget(MIN_COMMAND_BUDGET_MS, "read Tomcat logs")?;
     let (_, jar_path) = ensure_launcher_jar()?;
     let mut cmd = Command::new("java")
         .arg("-cp")
